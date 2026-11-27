@@ -56,6 +56,7 @@ readonly BACKUP_PY="${LIB_DIR}/vincula-backup.py"
 readonly TELEMETRY_PY="${LIB_DIR}/telemetry_snapshot.py"
 readonly INSPECT_PY="${LIB_DIR}/inspect_snapshot.py"
 readonly VERIFY_PY="${LIB_DIR}/verify_snapshot.py"
+readonly CONFIG_TRANSACTION_PY="${LIB_DIR}/config_transaction.py"
 readonly EVENT_SCHEMA_FILE="${LIB_DIR}/vincula-event.schema.json"
 readonly VAR_LIB_VINCULA="/var/lib/vincula"
 readonly ACCOUNTING_DB_FILE="${VAR_LIB_VINCULA}/accounting.db"
@@ -2168,6 +2169,7 @@ install_accountd_artifacts() {
   [[ -f "${root}/lib/telemetry_snapshot.py" ]] || die "Missing ${root}/lib/telemetry_snapshot.py"
   [[ -f "${root}/lib/inspect_snapshot.py" ]] || die "Missing ${root}/lib/inspect_snapshot.py"
   [[ -f "${root}/lib/verify_snapshot.py" ]] || die "Missing ${root}/lib/verify_snapshot.py"
+  [[ -f "${root}/lib/config_transaction.py" ]] || die "Missing ${root}/lib/config_transaction.py"
   [[ -f "${root}/lib/vincula-accountd.service" ]] || die "Missing ${root}/lib/vincula-accountd.service"
   install -m 0644 "${root}/lib/vincula-accountd.py" "$staged_py"
   install -m 0644 "${root}/lib/vincula-stats.py" "$staged_stats"
@@ -2189,6 +2191,7 @@ install_accountd_artifacts() {
   atomic_install "$staged_telemetry" "$TELEMETRY_PY" 0644 root root
   atomic_install "${root}/lib/inspect_snapshot.py" "$INSPECT_PY" 0644 root root
   atomic_install "${root}/lib/verify_snapshot.py" "$VERIFY_PY" 0644 root root
+  atomic_install "${root}/lib/config_transaction.py" "$CONFIG_TRANSACTION_PY" 0644 root root
   atomic_install "$staged_unit" "$ACCOUNTD_UNIT" 0644 root root
   # Create empty DB file ownership marker (daemon initializes schema).
   if [[ ! -f "$ACCOUNTING_DB_FILE" ]]; then
@@ -2228,6 +2231,7 @@ validate_accounting_artifacts() {
   [[ -f "$TELEMETRY_PY" ]] || die "Missing telemetry helper ${TELEMETRY_PY}"
   [[ -f "$INSPECT_PY" ]] || die "Missing inspect helper ${INSPECT_PY}"
   [[ -f "$VERIFY_PY" ]] || die "Missing verify helper ${VERIFY_PY}"
+  [[ -f "$CONFIG_TRANSACTION_PY" ]] || die "Missing config transaction helper ${CONFIG_TRANSACTION_PY}"
   [[ -f "$STORAGE_PY" ]] || die "Missing storage helper ${STORAGE_PY}"
   [[ -f "$ACCOUNTD_UNIT" ]] || die "Missing accounting unit ${ACCOUNTD_UNIT}"
   python_syntax_check "$ACCOUNTD_PY" || die "vincula-accountd.py failed syntax check"
@@ -2237,6 +2241,7 @@ validate_accounting_artifacts() {
   python_syntax_check "$TELEMETRY_PY" || die "telemetry_snapshot.py failed syntax check"
   python_syntax_check "$INSPECT_PY" || die "inspect_snapshot.py failed syntax check"
   python_syntax_check "$VERIFY_PY" || die "verify_snapshot.py failed syntax check"
+  python_syntax_check "$CONFIG_TRANSACTION_PY" || die "config_transaction.py failed syntax check"
   python_syntax_check "$STORAGE_PY" || die "storage_v5.py failed syntax check"
   if command -v systemd-analyze >/dev/null 2>&1; then
     systemd-analyze verify "$ACCOUNTD_UNIT" || die "vincula-accountd.service failed systemd-analyze verify"

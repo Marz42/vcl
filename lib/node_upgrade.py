@@ -559,11 +559,22 @@ def run_upgrade_apply(
             "post-upgrade instance_id changed (identity not preserved)"
         )
 
+    observer_synced = False
+    has_obs = getattr(host, "has_bound_observe_credential", None)
+    sync_obs = getattr(host, "sync_node_observer", None)
+    if callable(has_obs) and callable(sync_obs) and has_obs(node):
+        try:
+            sync_obs(node, fail_with_die=False)
+            observer_synced = True
+        except Exception as exc:
+            return _partial(f"post-upgrade observer key sync failed: {exc}")
+
     out = _finished_base()
     out.update(
         {
             "ok": True,
             "state": "SUCCESS",
+            "observer_synced": observer_synced,
         }
     )
     return out

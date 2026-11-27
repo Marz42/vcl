@@ -2466,6 +2466,11 @@ class FleetUIHandler(BaseHTTPRequestHandler):
             if path == "/api/inspect":
                 self._send_json(200, fleet().cached_inspection(one("node") or None))
                 return
+            if path == "/api/declarative":
+                f = fleet()
+                doc = f.load_declarative_module().readonly_ui_summary(f._FLEET_HOST)
+                self._send_json(200, doc)
+                return
             if path in ("/api/findings", "/api/timeline"):
                 try:
                     limit = int(one("limit") or "100")

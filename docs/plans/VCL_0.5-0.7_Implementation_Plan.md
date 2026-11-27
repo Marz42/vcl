@@ -552,6 +552,8 @@ git diff --check
 ### 7.6 0.6.x 执行起始清单
 
 - [x] 0.5.5 H05 已签署，PR #15 已合入 `main`。参考 [H05 实录](../evidence/0.5.5/HUMAN_ACCEPTANCE.md)。
-- [ ] 从合入后的 `main` 建立开发基线，登记 SHA、兼容范围和隔离环境。
-- [ ] 执行 [0.6.x SPEC](../specs/V0.6.x_SPEC.md) 的 F06-01/F06-02，冻结 M0 和配置事务 G0。
-- [ ] 交付 M0 及一个完整的声明式变更/回滚场景，再开展 0.6.3 双用户出口实验。
+- [x] 从合入后并含修订 roadmap 的基线拉出开发分支 `codex/0.6.0`（源自 `codex/docs-0.5.5-roadmap` `e055635`，`main` 为 `9cab4ac`），冻结 [0.6.0 G0 规格](../specs/V0.6.0_Spec.md)。
+- [x] 执行 [0.6.x SPEC](../specs/V0.6.x_SPEC.md) 的 F06-01/F06-02，冻结 M0 和配置事务 G0：
+  - [x] F06-01（`0.6.0 M0` SSH & Observer 三层闭环与 `observer-batch/v1`）已完成编码与 Python 离线单测验证；证据见 [`F06-01_SSH_OBSERVER_BATCH.md`](../evidence/0.6.0/F06-01_SSH_OBSERVER_BATCH.md)（Linux `bash tests/test.sh` 与 Live 复用待 0.6.0 收尾补跑）。
+  - [x] F06-02（0.6.0 Declarative Core：`Desired / Diff / Operation / LKG / R-03` 事务骨架）已完成编码与 Python 离线单测/失败注入验证；证据见 [`F06-02_DECLARATIVE_LKG_R03.md`](../evidence/0.6.0/F06-02_DECLARATIVE_LKG_R03.md)（Linux `bash tests/test.sh`、构建产物校验与 Live 验证待 0.6.0 收尾集中补跑）。
+- [ ] 在 Linux/WSL 环境补跑 `tests/test.sh`、`scripts/build-*.sh` 与 Live 验证完成 0.6.0 收尾，再开展 0.6.3 双用户出口实验。

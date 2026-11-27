@@ -290,6 +290,20 @@ def _harden_remote_legacy_secrets(
         host.die(f"legacy seed remote secret harden failed: {detail}")
 
 
+def accountd_health_timeout_env() -> Optional[str]:
+    """Validate and return optional VCL_ACCOUNTD_HEALTH_TIMEOUT (1..3600)."""
+    raw = os.environ.get("VCL_ACCOUNTD_HEALTH_TIMEOUT", "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError("VCL_ACCOUNTD_HEALTH_TIMEOUT must be an integer between 1 and 3600") from exc
+    if not 1 <= val <= 3600:
+        raise ValueError("VCL_ACCOUNTD_HEALTH_TIMEOUT must be an integer between 1 and 3600")
+    return str(val)
+
+
 def installer_remote_argv(
     unpack_script: str,
     *,
@@ -324,6 +338,14 @@ def installer_remote_argv(
         env_assigns.append(f"VCL_SERVER={vcl}")
     if vcl_port is not None:
         env_assigns.append(f"VCL_PORT={int(vcl_port)}")
+    try:
+        health_timeout = accountd_health_timeout_env()
+    except ValueError as exc:
+        if _host is not None:
+            _host.die(str(exc))
+        raise
+    if health_timeout is not None:
+        env_assigns.append(f"VCL_ACCOUNTD_HEALTH_TIMEOUT={health_timeout}")
     if env_assigns:
         argv = ["env", *env_assigns, *argv]
     return _priv_argv(privilege_mode, argv)
@@ -1022,6 +1044,11 @@ def run_provision(
     host_key: Optional[str] = None,
     admin_credential_ref: Optional[str] = None,
     bind_admin_at_commit: bool = False,
+    admin_agent_fingerprint: Optional[str] = None,
+    observe_credential_ref: Optional[str] = None,
+    observe_identity_file: Optional[str] = None,
+    observe_agent_fingerprint: Optional[str] = None,
+    observe_ssh_user: Optional[str] = None,
     vcl_server: Optional[str] = None,
     skip_preflight: bool = False,
     skip_sync: bool = False,
@@ -1252,10 +1279,20 @@ def run_provision(
             # and verify), then let the registry reference it. A failure here
             # leaves the old registry intact and at worst an unreferenced
             # binding; the registry never points at a missing binding.
-            if bind_admin_at_commit and admin_ref and identity_file:
-                host.bind_identity_file(admin_ref, identity_file)
+            if bind_admin_at_commit and admin_ref:
+                if admin_agent_fingerprint:
+                    host.bind_agent(admin_ref, admin_agent_fingerprint)
+                elif identity_file:
+                    host.bind_identity_file(admin_ref, identity_file)
+            obs_ref = observe_credential_ref
+            if observe_identity_file:
+                obs_ref = host.allocate_node_credential_ref(name, "observe")
+                host.bind_identity_file(obs_ref, observe_identity_file)
+            elif observe_agent_fingerprint:
+                obs_ref = host.allocate_node_credential_ref(name, "observe")
+                host.bind_agent(obs_ref, observe_agent_fingerprint)
             reg = host.load_registry()
-            host.add_node(
+            record = host.add_node(
                 reg,
                 node_id=node_id,
                 name=name,
@@ -1264,7 +1301,16 @@ def run_provision(
                 ssh_port=ssh_port,
                 identity_file=reg_identity,
                 admin_credential_ref=admin_ref,
+                observe_credential_ref=obs_ref,
+                observe_ssh_user=observe_ssh_user,
             )
+            if obs_ref and hasattr(host, "sync_node_observer"):
+                host.sync_node_observer(
+                    record,
+                    observe_ref=obs_ref,
+                    observe_user=observe_ssh_user,
+                    extra=extra,
+                )
             host.save_registry(None, reg)
 
         try:

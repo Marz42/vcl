@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 NODES = HERE / "nodes"
 
 FORBIDDEN = ("StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null")
-KNOWN_KINDS = ("identity", "status", "verify", "capabilities", "telemetry_snapshot", "user", "audit", "backup", "restore", "upgrade")
+KNOWN_KINDS = ("identity", "status", "verify", "capabilities", "telemetry_snapshot", "telemetry_batch", "user", "audit", "backup", "restore", "upgrade", "observer", "config", "reconfigure")
 NODE_PAYLOAD_VERSION = os.environ.get("VCL_FAKE_NODE_VERSION", "0.5.5").strip() or "0.5.5"
 NODE_TARBALL_BASENAME = f"vincula-node-{NODE_PAYLOAD_VERSION}.tar.gz"
 USER_ID_RE = re.compile(
@@ -173,6 +173,8 @@ def _remote_kind(remote: list[str]) -> tuple[str, list[str]]:
     kind = args[0]
     if kind == "telemetry" and len(args) >= 2 and args[1] == "snapshot":
         return "telemetry_snapshot", args[2:]
+    if kind == "telemetry" and len(args) >= 2 and args[1] == "batch":
+        return "telemetry_batch", args[2:]
     if kind in KNOWN_KINDS:
         return kind, args[1:]
     return "unknown", args
@@ -1980,6 +1982,159 @@ def _handle_prepare(alias: str, remote: list[str]) -> int:
     return 0
 
 
+def _fake_capabilities_doc() -> dict:
+    caps = ["telemetry/v1"]
+    if os.environ.get("VCL_FAKE_DISABLE_BATCH", "").strip() != "1":
+        caps.append("observer-batch/v1")
+    if os.environ.get("VCL_FAKE_DISABLE_DECLARATIVE", "").strip() != "1":
+        caps.extend(["declarative-apply/v1", "reconfigure/v1"])
+    return {
+        "schema": "capabilities/v1",
+        "node_version": NODE_PAYLOAD_VERSION,
+        "capabilities": caps,
+    }
+
+
+def _handle_config_transaction(alias: str, kind: str, rest: list[str]) -> int:
+    node_dir = _alias_dir(alias)
+    state_dir = node_dir / "etc_vincula"
+    config_path = node_dir / "config.json"
+    tx_dir = node_dir / "transactions"
+    binary_path = node_dir / "sing-box"
+    tx_path = HERE.parent.parent / "lib" / "config_transaction.py"
+    spec_mod = importlib.util.spec_from_file_location("fake_ssh_cfg_tx", tx_path)
+    assert spec_mod is not None and spec_mod.loader is not None
+    tx = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(tx)
+
+    args = list(rest)
+    if kind == "config":
+        if not args or args[0] != "transaction":
+            sys.stderr.write("usage: vcl config transaction status|recover|apply ...\n")
+            return 2
+        args = args[1:]
+    else:
+        args = ["apply", *args]
+    sub = args[0] if args else "status"
+    if sub == "status":
+        doc = tx.transaction_status(state_dir=state_dir, config_path=config_path, tx_dir=tx_dir)
+        _emit_json(doc)
+        return 0
+    if sub == "recover":
+        doc = tx.recover_if_needed(
+            state_dir=state_dir,
+            config_path=config_path,
+            tx_dir=tx_dir,
+            restart_runner=lambda _p: (True, ""),
+        )
+        _emit_json(doc)
+        return 0 if doc.get("state") != "UNRECOVERABLE" else 22
+    if sub != "apply":
+        sys.stderr.write("usage: vcl config transaction status|recover|apply ...\n")
+        return 2
+
+    spec_doc: dict = {}
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if tok == "--spec-json" and i + 1 < len(args):
+            spec_doc.update(json.loads(args[i + 1]))
+            i += 2
+        elif tok == "--port" and i + 1 < len(args):
+            spec_doc["port"] = int(args[i + 1])
+            i += 2
+        elif tok == "--reality-server-name" and i + 1 < len(args):
+            spec_doc["reality_server_name"] = args[i + 1]
+            i += 2
+        elif tok == "--server" and i + 1 < len(args):
+            spec_doc["server"] = args[i + 1]
+            i += 2
+        elif tok == "--operation-id" and i + 1 < len(args):
+            spec_doc["operation_id"] = args[i + 1]
+            i += 2
+        elif tok == "--expected-node-id" and i + 1 < len(args):
+            spec_doc["expected_node_id"] = args[i + 1]
+            i += 2
+        elif tok == "--expected-instance-id" and i + 1 < len(args):
+            spec_doc["expected_instance_id"] = args[i + 1]
+            i += 2
+        elif tok == "--expected-config-hash" and i + 1 < len(args):
+            spec_doc["expected_config_nonsecret_sha256"] = args[i + 1]
+            i += 2
+        elif tok == "--json":
+            i += 1
+        else:
+            i += 1
+    rc, doc = tx.apply_transaction(
+        spec=spec_doc,
+        state_dir=state_dir,
+        config_path=config_path,
+        binary_path=binary_path,
+        lib_dir=node_dir / "lib",
+        accounting_db=node_dir / "accounting.db",
+        tx_dir=tx_dir,
+        root=node_dir,
+        check_runner=lambda _p: (os.environ.get("VCL_FAKE_CHECK_FAIL", "").strip() != "1", "fake check failed"),
+        restart_runner=lambda _p: (True, ""),
+        health_runner=lambda _p: (os.environ.get("VCL_FAKE_HEALTH_FAIL", "").strip() != "1", "fake health failed"),
+    )
+    _emit_json(doc)
+    return rc
+
+
+def _fake_telemetry_snapshot_doc(alias: str) -> dict:
+    ident = _load_fixture(alias, "identity")
+    return {
+        "schema": "telemetry/v1",
+        "node_id": ident.get("node_id"),
+        "instance_id": ident.get("instance_id"),
+        "observed_at": _utc_now(),
+        "uptime_seconds": 3600,
+        "load": {"load1": 0.1, "load5": 0.1, "load15": 0.1},
+        "memory": {"total_bytes": 2147483648, "used_bytes": 1073741824},
+        "filesystem": {
+            "mount": "/",
+            "total_bytes": 53687091200,
+            "used_bytes": 10737418240,
+        },
+        "network": {"rx_bytes": 1000, "tx_bytes": 2000},
+        "sing_box": {
+            "active": True,
+            "connection_count": 3,
+            "restart_count": 0,
+            "last_restart_at": None,
+        },
+        "accountd": {
+            "active": True,
+            "last_poll_age_seconds": 10,
+            "export_seq": 1,
+            "last_event_age_seconds": 15,
+        },
+    }
+
+
+def _handle_observer(alias: str, rest: list[str]) -> int:
+    if len(rest) == 3 and rest[0] == "install-key" and rest[1] == "--file":
+        raw_path = Path(rest[2])
+        key_file = raw_path if raw_path.is_file() else (_alias_dir(alias) / raw_path.name)
+        if not key_file.is_file():
+            sys.stderr.write("observer public key file not found\n")
+            return 2
+        text = key_file.read_text(encoding="utf-8", errors="replace").strip()
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not lines or not lines[0].startswith("ssh-ed25519 "):
+            sys.stderr.write("observer public key must use ssh-ed25519\n")
+            return 2
+        target_dir = _alias_dir(alias)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (target_dir / "observer_authorized_keys").write_text(lines[0] + "\n", encoding="utf-8")
+        obs_user = os.environ.get("VCL_OBSERVER_USER", "vincula-observer").strip() or "vincula-observer"
+        (target_dir / "observer_user").write_text(obs_user + "\n", encoding="utf-8")
+        return 0
+    sys.stderr.write("usage: vcl observer install-key --file PUBLIC_KEY_FILE\n")
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
     joined = " ".join(argv)
@@ -2066,6 +2221,10 @@ def main(argv: list[str] | None = None) -> int:
         return _handle_restore(alias, host, rest)
     if kind == "upgrade":
         return _handle_upgrade(alias, rest)
+    if kind == "observer":
+        return _handle_observer(alias, rest)
+    if kind in ("config", "reconfigure"):
+        return _handle_config_transaction(alias, kind, rest)
     if kind == "capabilities":
         if not _observation_supported(alias):
             return _unsupported_vcl_command(remote)
@@ -2083,11 +2242,59 @@ def main(argv: list[str] | None = None) -> int:
             )
             sys.stdout.write((" " * 1_000_000) + body + "\n")
             return 0
+        _emit_json(_fake_capabilities_doc())
+        return 0
+    if kind == "telemetry_batch":
+        if (
+            not _observation_supported(alias)
+            or os.environ.get("VCL_FAKE_DISABLE_BATCH", "").strip() == "1"
+        ):
+            return _unsupported_vcl_command(remote)
+        if (
+            os.environ.get("VCL_FAKE_CAP_PADDED_OVERSIZE", "").strip() == "1"
+            or os.environ.get("VCL_FAKE_TEL_PADDED_OVERSIZE", "").strip() == "1"
+        ):
+            sys.stdout.write((" " * 250_000) + json.dumps({"schema": "observer-batch/v1"}) + "\n")
+            return 0
+        _record_telemetry_audit(alias)
+        cap_doc = (
+            _oversized_capabilities()
+            if os.environ.get("VCL_FAKE_CAP_OVERSIZE", "").strip() == "1"
+            else _fake_capabilities_doc()
+        )
+        ident_doc = _apply_identity_drift(alias, _load_fixture(alias, "identity"))
+        status_doc = _apply_status_drift(alias, _load_fixture(alias, "status"))
+        tel_doc = (
+            _oversized_telemetry(ident_doc)
+            if os.environ.get("VCL_FAKE_TEL_OVERSIZE", "").strip() == "1"
+            else _fake_telemetry_snapshot_doc(alias)
+        )
+        sections: dict[str, dict] = {
+            "capabilities": {"ok": True, "state": "OK", "rc": 0, "payload": cap_doc},
+            "identity": {"ok": True, "state": "OK", "rc": 0, "payload": ident_doc},
+            "status": {"ok": True, "state": "OK", "rc": 0, "payload": status_doc},
+            "telemetry": {"ok": True, "state": "OK", "rc": 0, "payload": tel_doc},
+            "audit": {"ok": False, "state": "UNSUPPORTED", "rc": 1, "payload": None, "error": "unsupported"},
+            "users": {"ok": False, "state": "UNSUPPORTED", "rc": 1, "payload": None, "error": "unsupported"},
+        }
+        with_inspect = "--with-inspect" in rest
+        if with_inspect:
+            insp_file = _alias_dir(alias) / "inspect.json"
+            if insp_file.is_file():
+                sections["inspect"] = {
+                    "ok": True,
+                    "state": "OK",
+                    "rc": 0,
+                    "payload": json.loads(insp_file.read_text(encoding="utf-8")),
+                }
+            else:
+                sections["inspect"] = {"ok": False, "state": "UNSUPPORTED", "rc": 1, "payload": None, "error": "unsupported"}
         _emit_json(
             {
-                "schema": "capabilities/v1",
-                "node_version": NODE_PAYLOAD_VERSION,
-                "capabilities": ["telemetry/v1"],
+                "schema": "observer-batch/v1",
+                "utc_now": _utc_now(),
+                "with_inspect": with_inspect,
+                "sections": sections,
             }
         )
         return 0
@@ -2119,36 +2326,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write((" " * 100_000) + body + "\n")
             return 0
         _record_telemetry_audit(alias)
-        ident = _load_fixture(alias, "identity")
-        _emit_json(
-            {
-                "schema": "telemetry/v1",
-                "node_id": ident.get("node_id"),
-                "instance_id": ident.get("instance_id"),
-                "observed_at": _utc_now(),
-                "uptime_seconds": 3600,
-                "load": {"load1": 0.1, "load5": 0.1, "load15": 0.1},
-                "memory": {"total_bytes": 2147483648, "used_bytes": 1073741824},
-                "filesystem": {
-                    "mount": "/",
-                    "total_bytes": 53687091200,
-                    "used_bytes": 10737418240,
-                },
-                "network": {"rx_bytes": 1000, "tx_bytes": 2000},
-                "sing_box": {
-                    "active": True,
-                    "connection_count": 3,
-                    "restart_count": 0,
-                    "last_restart_at": None,
-                },
-                "accountd": {
-                    "active": True,
-                    "last_poll_age_seconds": 10,
-                    "export_seq": 1,
-                    "last_event_age_seconds": 15,
-                },
-            }
-        )
+        _emit_json(_fake_telemetry_snapshot_doc(alias))
         return 0
     data = _load_fixture(alias, kind)
     if kind == "identity":

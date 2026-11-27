@@ -57,35 +57,26 @@ def fetch_capabilities(
             "detail": detail or "capabilities not available on node",
             "credential_class": "observe",
         }
-    if state == "AUTH_FAILED":
-        # Top-level state stays AUTH_FAILED for every existing consumer; the
-        # specific cause rides alongside it as a machine code (FR-03).
+    if state in ("AUTH_FAILED", "TIMEOUT") or state != "OK" or payload is None:
+        out_state = state if state in ("AUTH_FAILED", "TIMEOUT") else "ERROR"
         result: dict[str, Any] = {
-            "state": "AUTH_FAILED",
-            "schema": CAPABILITIES_SCHEMA,
-            "detail": facts.get("summary") or detail,
-            "credential_class": "observe",
-        }
-        reason = facts.get("code")
-        if reason:
-            result["reason"] = reason
-        hint = facts.get("hint")
-        if hint:
-            result["hint"] = hint
-        return result
-    if state != "OK" or payload is None:
-        result = {
-            "state": "ERROR",
+            "state": out_state,
             "schema": CAPABILITIES_SCHEMA,
             "detail": facts.get("summary") or detail or "capabilities fetch failed",
             "credential_class": "observe",
         }
+        phase = facts.get("phase")
+        if phase:
+            result["phase"] = phase
         reason = facts.get("code")
         if reason:
             result["reason"] = reason
         hint = facts.get("hint")
         if hint:
             result["hint"] = hint
+        credential_state = facts.get("credential_state")
+        if credential_state:
+            result["credential_state"] = credential_state
         return result
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     if len(raw.encode("utf-8")) > CAPABILITIES_MAX_BYTES:

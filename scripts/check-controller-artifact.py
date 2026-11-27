@@ -147,7 +147,7 @@ def smoke(root):
     for relative in ('tests/fixtures/schemas/cache-status/v1-absent-valid.json',
                      'tests/fixtures/schemas/cache-status/v1-unknown-invalid.json'):
         require(relative in locked, 'distributed capacity fixture missing')
-    require({"lib/inspect_snapshot.py", "lib/verify_snapshot.py", "lib/accountd_runtime.py", "lib/observer.py"} <= node_locked, "Node observation payload incomplete")
+    require({"lib/inspect_snapshot.py", "lib/verify_snapshot.py", "lib/accountd_runtime.py", "lib/observer.py", "lib/config_transaction.py"} <= node_locked, "Node observation payload incomplete")
     node_cli = sys.platform == "linux" and os.geteuid() == 0
     if node_cli:
         fixture = root.parent / "node-fixture"

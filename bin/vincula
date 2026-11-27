@@ -35,6 +35,7 @@ readonly BACKUP_PY="${LIB_DIR}/vincula-backup.py"
 readonly TELEMETRY_PY="${LIB_DIR}/telemetry_snapshot.py"
 readonly INSPECT_PY="${LIB_DIR}/inspect_snapshot.py"
 readonly VERIFY_PY="${LIB_DIR}/verify_snapshot.py"
+readonly CONFIG_TRANSACTION_PY="${LIB_DIR}/config_transaction.py"
 readonly VAR_LIB_VINCULA="${VCL_VAR_LIB_VINCULA:-/var/lib/vincula}"
 readonly ACCOUNTING_DB_FILE="${VCL_ACCOUNTING_DB_FILE:-${VAR_LIB_VINCULA}/accounting.db}"
 readonly EVENTS_JSONL_FILE="${VAR_LIB_VINCULA}/events.jsonl"
@@ -170,6 +171,10 @@ Usage:
                         In-place upgrade checkpoint via helper (staged on apply)
   vcl upgrade rollback DIR [--verify-only] [--json]
                         Roll back to an upgrade checkpoint; fail-closed on services
+  vcl config transaction status|recover|apply [--json] [...]
+                        Transactional config / LKG generation management (declarative-apply/v1)
+  vcl reconfigure [--port PORT] [--reality-server-name HOST] [--server HOST] [--json]
+                        R-03 typed reconfiguration using LKG transaction
   vcl uninstall        Remove this Vincula-managed installation
   vcl uninstall --yes  Uninstall without interactive confirmation
   vcl version          Print vincula and sing-box versions
@@ -1007,13 +1012,50 @@ print(
         {
             "schema": "capabilities/v1",
             "node_version": sys.argv[1],
-            "capabilities": ["telemetry/v1", "audit-health/v1", "user-traffic/v1", "inspect/v1", "verify/v2"],
+            "capabilities": [
+                "telemetry/v1",
+                "audit-health/v1",
+                "user-traffic/v1",
+                "inspect/v1",
+                "verify/v2",
+                "observer-batch/v1",
+                "declarative-apply/v1",
+                "reconfigure/v1",
+            ],
         },
         ensure_ascii=False,
         indent=2,
     )
 )
 PY
+}
+
+cmd_config() {
+  local sub=${1:-}
+  [[ "$sub" == "transaction" ]] || die "usage: vcl config transaction status|recover|apply [...]"
+  shift
+  local tx_py
+  tx_py=$(_resolve_lib_py "config_transaction.py" "$CONFIG_TRANSACTION_PY") || die "config_transaction helper is missing."
+  local action=${1:-}
+  case "$action" in
+    status)
+      python3 -B "$tx_py" "$@"
+      ;;
+    recover|apply)
+      acquire_vincula_op_lock
+      python3 -B "$tx_py" "$@"
+      ;;
+    *)
+      die "usage: vcl config transaction status|recover|apply [...]"
+      ;;
+  esac
+}
+
+cmd_reconfigure() {
+  local tx_py
+  tx_py=$(_resolve_lib_py "config_transaction.py" "$CONFIG_TRANSACTION_PY") || die "config_transaction helper is missing."
+  acquire_vincula_op_lock
+  python3 -B "$tx_py" apply "$@"
 }
 
 resolve_telemetry_py() {
@@ -1058,8 +1100,28 @@ cmd_telemetry() {
       [[ "${1:-}" == --json ]] || die "telemetry snapshot requires --json."
       cmd_telemetry_snapshot_json
       ;;
+    batch)
+      shift
+      local with_inspect=0
+      local json_mode=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --with-inspect) with_inspect=1; shift ;;
+          --json) json_mode=1; shift ;;
+          *) die "usage: vcl telemetry snapshot|audit|users|batch [--with-inspect] --json" ;;
+        esac
+      done
+      [[ "$json_mode" -eq 1 ]] || die "telemetry batch requires --json."
+      local observer_py
+      observer_py=$(_resolve_lib_py "observer.py" "$OBSERVER_PY") || die "observer helper is missing."
+      if [[ "$with_inspect" -eq 1 ]]; then
+        python3 "$observer_py" batch --with-inspect --json --vcl "$0"
+      else
+        python3 "$observer_py" batch --json --vcl "$0"
+      fi
+      ;;
     *)
-      die "usage: vcl telemetry snapshot|audit|users --json"
+      die "usage: vcl telemetry snapshot|audit|users|batch [--with-inspect] --json"
       ;;
   esac
 }
@@ -3610,6 +3672,7 @@ cmd_upgrade_rollback() {
       telemetry_snapshot.py) path=$TELEMETRY_PY; mode=0644; owner=root; group=root ;;
       inspect_snapshot.py) path=$INSPECT_PY; mode=0644; owner=root; group=root ;;
       verify_snapshot.py) path=$VERIFY_PY; mode=0644; owner=root; group=root ;;
+      config_transaction.py) path=$CONFIG_TRANSACTION_PY; mode=0644; owner=root; group=root ;;
       vincula-event.schema.json) path=$EVENT_SCHEMA_FILE; mode=0644; owner=root; group=root ;;
       vincula-accountd.service) path=$ACCOUNTD_UNIT; mode=0644; owner=root; group=root ;;
       events.jsonl) path=$EVENTS_JSONL_FILE; mode=0640; owner=root; group=$SERVICE_GROUP ;;
@@ -3766,6 +3829,7 @@ PY
     telemetry_snapshot.py \
     inspect_snapshot.py \
     verify_snapshot.py \
+    config_transaction.py \
     vincula-event.schema.json \
     vincula-accountd.service \
     events.jsonl; do
@@ -3977,6 +4041,8 @@ main() {
         audit) cmd_audit "$@" ;;
         backup) cmd_backup "$@" ;;
         upgrade) cmd_upgrade "$@" ;;
+        config) cmd_config "$@" ;;
+        reconfigure) cmd_reconfigure "$@" ;;
         *) die "Unknown command: ${command}. Run 'vcl help'." ;;
       esac
       ;;

@@ -38,6 +38,8 @@ FILES=(
   lib/legacy.py
   lib/ssh_transport.py
   lib/node_upgrade.py
+  lib/declarative.py
+  lib/config_transaction.py
   lib/observation/capabilities.py
   lib/observation/telemetry.py
   lib/observation/schema_validate.py
@@ -231,6 +233,8 @@ need = (
     f"{prefix}/lib/legacy.py",
     f"{prefix}/lib/ssh_transport.py",
     f"{prefix}/lib/node_upgrade.py",
+    f"{prefix}/lib/declarative.py",
+    f"{prefix}/lib/config_transaction.py",
     f"{prefix}/lib/observation/capabilities.py",
     f"{prefix}/lib/observation/telemetry.py",
     f"{prefix}/lib/observation/schema_validate.py",

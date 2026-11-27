@@ -16,23 +16,61 @@ import struct
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 SOCKET = "/run/vincula-observer.sock"
 USER = "vincula-observer"
-ALLOWED = frozenset({("identity", "--json"), ("capabilities", "--json"),
-                     ("telemetry", "snapshot", "--json"), ("telemetry", "audit", "--json"), ("telemetry", "users", "--json"),
-                     ("inspect", "--json"), ("status", "--json"), ("verify", "--json"), ("verify", "--extended", "--json")})
+BATCH_ARGS = ("telemetry", "batch", "--json")
+BATCH_INSPECT_ARGS = ("telemetry", "batch", "--with-inspect", "--json")
+ALLOWED = frozenset({
+    ("identity", "--json"),
+    ("capabilities", "--json"),
+    ("telemetry", "snapshot", "--json"),
+    ("telemetry", "audit", "--json"),
+    ("telemetry", "users", "--json"),
+    BATCH_ARGS,
+    BATCH_INSPECT_ARGS,
+    ("inspect", "--json"),
+    ("status", "--json"),
+    ("verify", "--json"),
+    ("verify", "--extended", "--json"),
+})
 MAX_RESPONSE = 65536
+MAX_BATCH_RESPONSE = 196608
 DEFAULT_COMMAND_TIMEOUT = 30
+BATCH_COMMAND_TIMEOUT = 60
+BATCH_INSPECT_COMMAND_TIMEOUT = 90
 VERIFY_COMMAND_TIMEOUT = 150
 REQUEST_FRAME_TIMEOUT = 15
+RESPONSE_FRAME_TIMEOUT = 15
 RESPONSE_FRAME_SLACK = 15
+
+BATCH_SPECS = (
+    ("capabilities", ("capabilities", "--json"), 4096),
+    ("identity", ("identity", "--json"), 4096),
+    ("status", ("status", "--json"), 16384),
+    ("telemetry", ("telemetry", "snapshot", "--json"), MAX_RESPONSE),
+    ("audit", ("telemetry", "audit", "--json"), 8192),
+    ("users", ("telemetry", "users", "--json"), 32768),
+)
+BATCH_INSPECT_SPEC = ("inspect", ("inspect", "--json"), MAX_RESPONSE)
+
+
+def max_response_for(args) -> int:
+    if tuple(args) in (BATCH_ARGS, BATCH_INSPECT_ARGS):
+        return MAX_BATCH_RESPONSE
+    return MAX_RESPONSE
 
 
 def command_timeout_seconds(args) -> int:
-    if tuple(args) == ("verify", "--json"):
+    targs = tuple(args)
+    if targs == ("verify", "--json"):
         return VERIFY_COMMAND_TIMEOUT
+    if targs == BATCH_INSPECT_ARGS:
+        return BATCH_INSPECT_COMMAND_TIMEOUT
+    if targs == BATCH_ARGS:
+        return BATCH_COMMAND_TIMEOUT
     return DEFAULT_COMMAND_TIMEOUT
 
 
@@ -69,9 +107,143 @@ def read_frame(channel, maximum, *, timeout=12):
             return json.loads(line)
 
 
+def _reject_nonfinite(name: str) -> None:
+    raise json.JSONDecodeError(f"non-finite JSON number: {name}", name, 0)
+
+
+def _run_batch_section(
+    vcl_bin: str,
+    name: str,
+    args: tuple[str, ...],
+    cap: int,
+    *,
+    timeout: int = DEFAULT_COMMAND_TIMEOUT,
+    execute=None,
+) -> dict:
+    if execute is not None:
+        return execute(name, list(args), cap)
+    env = (
+        {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}
+        if vcl_bin == "/usr/local/bin/vcl"
+        else dict(os.environ)
+    )
+    try:
+        proc = subprocess.run(
+            [vcl_bin, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "state": "TIMEOUT",
+            "rc": 124,
+            "payload": None,
+            "error": "Command timed out",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "state": "ERROR",
+            "rc": 127,
+            "payload": None,
+            "error": f"Command unavailable: {exc}",
+        }
+    raw = proc.stdout or b""
+    if len(raw) > cap:
+        return {
+            "ok": False,
+            "state": "OVERSIZE",
+            "rc": 1,
+            "payload": None,
+            "error": f"Response exceeded {cap} bytes",
+        }
+    parsed = None
+    try:
+        text = raw.decode("utf-8", errors="strict").strip()
+        if text:
+            candidate = json.loads(text, parse_constant=_reject_nonfinite)
+            if isinstance(candidate, dict):
+                parsed = candidate
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        parsed = None
+    rc = int(proc.returncode or 0)
+    if (
+        name == "inspect"
+        and rc in (0, 1)
+        and isinstance(parsed, dict)
+        and parsed.get("schema") == "inspect/v1"
+    ):
+        return {"ok": True, "state": "OK", "rc": rc, "payload": parsed}
+    if rc == 0 and isinstance(parsed, dict):
+        return {"ok": True, "state": "OK", "rc": 0, "payload": parsed}
+    err_detail = (
+        proc.stderr.decode("utf-8", errors="replace").strip()
+        if proc.stderr
+        else f"Command exited with status {rc}"
+    )
+    lowered_err = err_detail.lower()
+    fail_state = (
+        "UNSUPPORTED"
+        if rc == 127
+        or "unknown command" in lowered_err
+        or "unknown vcl command" in lowered_err
+        or "command not found" in lowered_err
+        else "ERROR"
+    )
+    return {
+        "ok": False,
+        "state": fail_state,
+        "rc": rc if rc != 0 else 1,
+        "payload": parsed,
+        "error": (err_detail or f"Command exited with status {rc}")[:500],
+    }
+
+
+def run_batch(
+    with_inspect: bool = False,
+    vcl_path: str | None = None,
+    *,
+    execute=None,
+) -> tuple[int, dict]:
+    """Run read-only observer snapshot sections in one invocation."""
+    resolved_vcl = vcl_path or os.environ.get("VCL_BIN", "").strip() or "/usr/local/bin/vcl"
+    specs = list(BATCH_SPECS)
+    if with_inspect:
+        specs.append(BATCH_INSPECT_SPEC)
+    sections: dict[str, dict] = {}
+    for name, args, cap in specs:
+        sections[name] = _run_batch_section(
+            resolved_vcl,
+            name,
+            args,
+            cap,
+            timeout=DEFAULT_COMMAND_TIMEOUT,
+            execute=execute,
+        )
+    envelope = {
+        "schema": "observer-batch/v1",
+        "utc_now": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "with_inspect": bool(with_inspect),
+        "sections": sections,
+    }
+    encoded = json.dumps(envelope, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(encoded) > MAX_BATCH_RESPONSE:
+        raise ValueError("observer batch response too large")
+    return 0, envelope
+
+
 def run_readonly(args, *, timeout=None):
-    if tuple(args) not in ALLOWED:
+    targs = tuple(args)
+    if targs not in ALLOWED:
         raise ValueError("observer command denied")
+    if targs in (BATCH_ARGS, BATCH_INSPECT_ARGS):
+        code, payload = run_batch(with_inspect=(targs == BATCH_INSPECT_ARGS))
+        return {"exit_code": code, "payload": payload}
     if timeout is None:
         timeout = command_timeout_seconds(args)
     process = subprocess.Popen(["/usr/local/bin/vcl", *args], stdin=subprocess.DEVNULL,
@@ -116,21 +288,23 @@ def broker(channel, *, execute=run_readonly, expected_uid=None):
         raise ValueError("invalid observer request")
     if any(not isinstance(arg, str) for arg in request["args"]) or tuple(request["args"]) not in ALLOWED:
         raise ValueError("observer command denied")
+    limit = max_response_for(request["args"])
     response = execute(request["args"])
     encoded = json.dumps(response, separators=(",", ":"), allow_nan=False).encode() + b"\n"
-    if len(encoded) > MAX_RESPONSE + 1024:
+    if len(encoded) > limit + 1024:
         raise ValueError("observer response too large")
     channel.sendall(encoded)
 
 
 def client(command):
     args = parse_command(command)
+    limit = max_response_for(args)
     frame_timeout = command_timeout_seconds(args) + RESPONSE_FRAME_SLACK
     with socket.socket(socket.AF_UNIX) as channel:
         channel.settimeout(frame_timeout)
         channel.connect(SOCKET)
         channel.sendall(json.dumps({"args": args}).encode() + b"\n")
-        doc = read_frame(channel, MAX_RESPONSE + 1024, timeout=frame_timeout)
+        doc = read_frame(channel, limit + 1024, timeout=frame_timeout)
     if not isinstance(doc, dict) or set(doc) != {"exit_code", "payload"} or type(doc["exit_code"]) is not int or doc["exit_code"] not in (0, 1) or not isinstance(doc["payload"], dict):
         raise ValueError("invalid observer response")
     sys.stdout.write(json.dumps(doc["payload"], allow_nan=False) + "\n")
@@ -212,8 +386,11 @@ def install_key(path):
 
 def main():
     parser = argparse.ArgumentParser(description="Typed, read-only observer transport")
-    parser.add_argument("mode", choices=("client", "broker", "install-key"))
+    parser.add_argument("mode", choices=("client", "broker", "install-key", "batch"))
     parser.add_argument("--file", type=Path)
+    parser.add_argument("--with-inspect", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--vcl", type=str)
     args = parser.parse_args()
     try:
         if args.mode == "client":
@@ -222,6 +399,15 @@ def main():
             with socket.socket(fileno=os.dup(0)) as channel:
                 broker(channel)
             return 0
+        if args.mode == "batch":
+            if not args.json:
+                raise ValueError("observer batch requires --json")
+            code, payload = run_batch(
+                with_inspect=bool(args.with_inspect),
+                vcl_path=args.vcl,
+            )
+            sys.stdout.write(json.dumps(payload, allow_nan=False) + "\n")
+            return code
         if args.file is None:
             raise ValueError("observer public key file required")
         install_key(args.file)

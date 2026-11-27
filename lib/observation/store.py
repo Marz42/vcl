@@ -34,6 +34,55 @@ CREATE INDEX IF NOT EXISTS samples_at ON telemetry_samples(at);
 """
 
 
+ALLOWED_FAILURE_PHASES = {
+    "credential",
+    "capabilities",
+    "telemetry",
+    "identity",
+    "status",
+    "inspect",
+    "verify",
+    "batch",
+    "transport",
+    "remote",
+    "users",
+    "audit",
+    "audit_export",
+}
+FAILURE_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+ALLOWED_CREDENTIAL_STATES = {
+    "OBSERVE_USER_UNCONFIGURED",
+    "UNBOUND",
+    "CREDENTIAL_UNBOUND",
+    "BROKEN",
+    "CREDENTIAL_MIGRATION_REQUIRED",
+    "MISSING_FILE",
+    "INVALID_MODE",
+    "AGENT_UNAVAILABLE",
+    "AGENT_KEY_MISSING",
+    "IDENTITY_FILE_MISSING",
+}
+
+
+def clean_failure(value) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    raw_phase = value.get("phase")
+    raw_code = value.get("code") or value.get("reason")
+    has_phase = isinstance(raw_phase, str) and raw_phase in ALLOWED_FAILURE_PHASES
+    has_code = isinstance(raw_code, str) and bool(FAILURE_CODE_RE.fullmatch(raw_code))
+    if not has_phase and not has_code:
+        return None
+    out = {
+        "phase": raw_phase if has_phase else "telemetry",
+        "code": raw_code if has_code else "REMOTE_ERROR",
+    }
+    raw_cstate = value.get("credential_state")
+    if isinstance(raw_cstate, str) and raw_cstate in ALLOWED_CREDENTIAL_STATES:
+        out["credential_state"] = raw_cstate
+    return out
+
+
 def encode(value) -> str:
     return json.dumps(value, separators=(",", ":"), allow_nan=False)
 
@@ -101,7 +150,8 @@ def decode_record(payload: str) -> dict:
             "audit_health": audit_health.clean(value.get("audit_health", {"state": "UNSUPPORTED"}), value["node_id"], value.get("instance_id")),
             "audit_progress": audit_health.clean_progress(value.get("audit_progress")),
             "audit_baseline": audit_health.clean_baseline(value.get("audit_baseline"), value["node_id"], value.get("instance_id")),
-            "user_traffic": user_traffic.clean(value.get("user_traffic", {"state": "UNSUPPORTED"}), value["node_id"], value.get("instance_id"))}
+            "user_traffic": user_traffic.clean(value.get("user_traffic", {"state": "UNSUPPORTED"}), value["node_id"], value.get("instance_id")),
+            "observation_failure": clean_failure(value.get("observation_failure"))}
 
 
 class Store:
@@ -164,6 +214,12 @@ class Store:
             # Reclaim expired rows before inserting, including after a previous SQLITE_FULL.
             self.prune(conn, now)
             record = health.build(node, result, previous, now, probe)
+            if record["observation_state"] != "OK":
+                record["observation_failure"] = clean_failure(
+                    result.get("observation_failure") or result
+                )
+            else:
+                record["observation_failure"] = None
             record["user_traffic"] = user_traffic.clean(result.get("user_traffic", {"state": "UNSUPPORTED"}), node["node_id"], record.get("instance_id"))
             record["audit_health"] = audit_health.clean(result.get("audit_health", {"state": "UNSUPPORTED"}), node["node_id"], record.get("instance_id"))
             diagnostic = record["audit_health"]
@@ -274,7 +330,13 @@ class Store:
                 item["received_at"] = None
             item["name"] = node["name"]
             if not include_audit:
-                for key in ("audit_health", "audit_progress", "audit_baseline", "user_traffic"):
+                for key in (
+                    "audit_health",
+                    "audit_progress",
+                    "audit_baseline",
+                    "user_traffic",
+                    "observation_failure",
+                ):
                     item.pop(key, None)  # Preserve the strict public monitor/v1 contract.
             out.append(item)
         return {"schema": "monitor/v1", "generated_at": health.utc(now), "cache_state": cache_state, "nodes": out}

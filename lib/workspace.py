@@ -439,6 +439,28 @@ def validate_registry(data: Any) -> dict[str, Any]:
         if not isinstance(fid, str) or not _host.UUID_RE.fullmatch(fid):
             _host.die(f"invalid fleet_id: {fid}")
         out["fleet_id"] = fid
+    if "desired" in data and data["desired"] is not None:
+        import importlib.util as _imp_util
+        import sys as _sys
+
+        _dec = _sys.modules.get("vcl_ws_declarative")
+        if _dec is None:
+            dec_path = Path(__file__).with_name("declarative.py")
+            if dec_path.is_file():
+                _spec = _imp_util.spec_from_file_location("vcl_ws_declarative", dec_path)
+                if _spec is not None and _spec.loader is not None:
+                    _dec = _imp_util.module_from_spec(_spec)
+                    _sys.modules["vcl_ws_declarative"] = _dec
+                    _spec.loader.exec_module(_dec)
+        if _dec is not None:
+            try:
+                out["desired"] = _dec.validate_desired_state(data["desired"], nodes=nodes)
+            except ValueError as exc:
+                _host.die(f"invalid fleet.json desired state: {exc}")
+        else:
+            if not isinstance(data["desired"], dict):
+                _host.die("fleet.json desired must be a JSON object")
+            out["desired"] = data["desired"]
     return out
 
 def load_registry(path: Optional[Path] = None) -> dict[str, Any]:

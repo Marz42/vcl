@@ -26,6 +26,7 @@ files=(
   lib/inspect_snapshot.py
   lib/storage_v5.py
   lib/verify_snapshot.py
+  lib/config_transaction.py
   lib/vincula-accountd.service
 )
 

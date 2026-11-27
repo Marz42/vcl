@@ -11540,6 +11540,9 @@ assert_success "F7-1 T2 init" fleet init
 assert_success "F7-1 T2 add lax" \
   fleet node add lax --host 203.0.113.10 --offline --node-id "$LAX_REMOTE_NODE_ID"
 assert_success "F7-1 T2 migrate" fleet workspace migrate
+F71_ADMIN_REF=$(fleet node show lax | sed -n 's/^admin_credential_ref=//p')
+assert_success "F7-1 T2 bind observe ref after migrate" \
+  fleet node set lax --observe-credential-ref "$F71_ADMIN_REF"
 assert_success "F7-1 T2 verify before" fleet workspace verify
 F71_IID="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 # Snapshot portable history + digest before injected-failure sync
@@ -15510,6 +15513,7 @@ for node in data.get("nodes") or []:
     if node.get("name") == "lax":
         node["admin_credential_ref"] = "admin-key"
         node["observe_credential_ref"] = "observe-key"
+        node["observe_ssh_user"] = "vincula-observer"
         node.pop("identity_file", None)
 p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
@@ -15554,6 +15558,7 @@ spec.loader.exec_module(fleet)
 node = {
     "name": "lax", "node_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     "ssh_host": "203.0.113.10", "ssh_user": "root", "ssh_port": 22,
+    "observe_ssh_user": "vincula-observer",
     "enabled": True,
 }
 identity = {
@@ -16584,6 +16589,7 @@ fleet.ssh_run = lambda *a, **k: subprocess.CompletedProcess(
 )
 node = {"name": "sg", "node_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
         "ssh_host": "203.0.113.12", "ssh_user": "root", "ssh_port": 22,
+        "observe_ssh_user": "vincula-observer",
         "enabled": True,
         "identity_file": __import__("os").environ["SSH_THREE_KEY"]}
 row = fleet.probe_node(node, want_verify=False)
@@ -16675,7 +16681,7 @@ def fake_ssh_run(host, user, port, remote_cmd, **kwargs):
         ["ssh"], 0, padded, ""
     )
 
-node = {"name": "n", "ssh_host": "h", "ssh_user": "root", "ssh_port": 22}
+node = {"name": "n", "ssh_host": "h", "ssh_user": "root", "ssh_port": 22, "observe_ssh_user": "vincula-observer"}
 st4, pl4, d4 = tr.ssh_remote_json_for_class(
     node=node,
     remote_cmd=["vcl", "capabilities", "--json"],

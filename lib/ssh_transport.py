@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 from typing import Any, Callable, Literal, Optional
@@ -33,6 +34,7 @@ TIMEOUT_MARKERS = (SSH_TIMEOUT_MARKER, SCP_TIMEOUT_MARKER)
 CODE_AUTH_LIMIT = "AUTH_LIMIT"
 CODE_AUTH_DENIED = "AUTH_DENIED"
 CODE_CREDENTIAL_UNBOUND = "CREDENTIAL_UNBOUND"
+CODE_OBSERVE_USER_UNCONFIGURED = "OBSERVE_USER_UNCONFIGURED"
 CODE_AGENT_UNAVAILABLE = "AGENT_UNAVAILABLE"
 CODE_AGENT_KEY_MISSING = "AGENT_KEY_MISSING"
 CODE_IDENTITY_FILE_MISSING = "IDENTITY_FILE_MISSING"
@@ -224,6 +226,8 @@ def phase_for_command(remote_cmd: Optional[list[str]]) -> str:
     if len(parts) < 2:
         return "transport"
     verb = parts[1]
+    if verb == "telemetry" and len(parts) >= 3 and parts[2] == "batch":
+        return "batch"
     if verb == "audit":
         return "audit_export" if "export" in parts else "audit"
     if verb in ("user", "users"):
@@ -322,6 +326,14 @@ def parse_stdout_json(
     return "OK", payload, ""
 
 
+def _callable_accepts_param(fn: Callable[..., Any], param_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return param_name in sig.parameters
+
+
 def ssh_remote_json_for_class(
     *,
     node: dict[str, Any],
@@ -336,11 +348,14 @@ def ssh_remote_json_for_class(
     unsupported_on_missing_command: bool = False,
     max_stdout_bytes: Optional[int] = None,
     facts: Optional[dict[str, Any]] = None,
+    resolve_identity: Optional[
+        Callable[[dict[str, Any], CredentialClass], dict[str, Any]]
+    ] = None,
 ) -> tuple[str, Optional[dict[str, Any]], str]:
     """SSH remote vcl --json with explicit credential class routing.
 
     Returns ``(state, payload, detail)`` where state is one of
-    ``OK``, ``ERROR``, ``AUTH_FAILED``, ``UNSUPPORTED``.
+    ``OK``, ``ERROR``, ``AUTH_FAILED``, ``TIMEOUT``, ``UNSUPPORTED``.
 
     ``detail`` is the safe, fixed-template operator text for authentication
     failures; raw remote text is never echoed back as the user-facing detail.
@@ -349,17 +364,56 @@ def ssh_remote_json_for_class(
     When ``max_stdout_bytes`` is set, SSH capture is bounded and raw UTF-8
     length is checked before ``json.loads`` (whitespace padding cannot bypass).
     """
+    if credential_class == "observe":
+        ssh_user = str(node.get("observe_ssh_user") or "").strip()
+        if not ssh_user or ssh_user == "root":
+            cred_facts = credential_failure_facts(
+                CODE_CREDENTIAL_UNBOUND,
+                credential_state=CODE_OBSERVE_USER_UNCONFIGURED,
+                phase="credential",
+            )
+            if facts is not None:
+                facts.clear()
+                facts.update(cred_facts)
+            return "ERROR", None, operator_failure_text(cred_facts)
+    else:
+        ssh_user = str(node.get("ssh_user") or "root")
+
+    agent_fp: Optional[str] = None
+    if resolve_identity is not None:
+        ident = resolve_identity(node, credential_class)
+        if ident.get("state") != "OK":
+            code = str(ident.get("code") or CODE_CREDENTIAL_UNBOUND)
+            cstate = str(ident.get("credential_state") or ident.get("code") or code)
+            cred_facts = credential_failure_facts(
+                code,
+                credential_state=cstate,
+                phase="credential",
+            )
+            if facts is not None:
+                facts.clear()
+                facts.update(cred_facts)
+            return "ERROR", None, operator_failure_text(cred_facts)
+        identity_file = ident.get("path")
+        agent_fp = ident.get("fingerprint")
+    else:
+        identity_file = identity_for_class(node, credential_class)
+
     run_kwargs: dict[str, Any] = {
         "batch": True,
         "extra": extra,
-        "identity_file": identity_for_class(node, credential_class),
+        "identity_file": identity_file,
         "timeout": timeout,
     }
+    if _callable_accepts_param(ssh_run, "credential_class"):
+        run_kwargs["credential_class"] = credential_class
+    if agent_fp is not None and _callable_accepts_param(ssh_run, "agent_fingerprint"):
+        run_kwargs["agent_fingerprint"] = agent_fp
     if max_stdout_bytes is not None:
         run_kwargs["max_stdout_bytes"] = max_stdout_bytes
     proc = ssh_run(
         node["ssh_host"],
-        node.get("observe_ssh_user", node["ssh_user"]) if credential_class == "observe" else node["ssh_user"],
+        ssh_user,
         int(node.get("ssh_port") or 22),
         remote_cmd,
         **run_kwargs,
@@ -384,6 +438,8 @@ def ssh_remote_json_for_class(
         # must never carry the endpoint, a logical identity or remote text.
         if is_auth_failure(raw_detail):
             return "AUTH_FAILED", None, classified["summary"]
+        if classified["code"] == CODE_TIMEOUT:
+            return "TIMEOUT", None, classified["summary"]
         return "ERROR", None, classified["summary"]
     if unsupported_on_missing_command and proc.returncode != 0:
         if is_unsupported_remote(raw_detail, returncode=proc.returncode):

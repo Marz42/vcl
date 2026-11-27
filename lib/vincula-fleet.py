@@ -517,9 +517,14 @@ CREDENTIAL_PURPOSES = _AC.CREDENTIAL_PURPOSES
 ADMIN_REF_KEY = _AC.ADMIN_REF_KEY
 OBSERVE_REF_KEY = _AC.OBSERVE_REF_KEY
 CODE_CREDENTIAL_UNBOUND = _AC.CODE_CREDENTIAL_UNBOUND
+CODE_OBSERVE_USER_UNCONFIGURED = _AC.CODE_OBSERVE_USER_UNCONFIGURED
+CODE_OBSERVE_KEY_TYPE_UNSUPPORTED = _AC.CODE_OBSERVE_KEY_TYPE_UNSUPPORTED
+CODE_INVALID_PUBLIC_KEY = _AC.CODE_INVALID_PUBLIC_KEY
 CODE_AGENT_UNAVAILABLE = _AC.CODE_AGENT_UNAVAILABLE
 CODE_AGENT_KEY_MISSING = _AC.CODE_AGENT_KEY_MISSING
 CODE_IDENTITY_FILE_MISSING = _AC.CODE_IDENTITY_FILE_MISSING
+DEFAULT_OBSERVE_SSH_USER = "vincula-observer"
+MAX_OBSERVER_BATCH_STDOUT_BYTES = 196608
 credential_bindings_path = _AC.credential_bindings_path
 bindings_file_schema_version = _AC.bindings_file_schema_version
 binding_public_key_path = _AC.binding_public_key_path
@@ -532,6 +537,11 @@ read_agent_keys = _AC.read_agent_keys
 agent_key_by_fingerprint = _AC.agent_key_by_fingerprint
 fingerprint_public_key_line = _AC.fingerprint_public_key_line
 normalize_fingerprint = _AC.normalize_fingerprint
+validate_ed25519_public_key = _AC.validate_ed25519_public_key
+extract_identity_public_key = _AC.extract_identity_public_key
+public_key_for_binding = _AC.public_key_for_binding
+validate_observe_public_key_line = _AC.validate_observe_public_key_line
+validate_observe_ref = _AC.validate_observe_ref
 resolve_binding = _AC.resolve_binding
 resolve_identity = _AC.resolve_identity
 
@@ -545,7 +555,13 @@ verify_bindings_report = _AC.verify_bindings_report
 migration_targets = _AC.migration_targets
 allocate_node_credential_ref = _AC.allocate_node_credential_ref
 plan_node_credential_binding = _AC.plan_node_credential_binding
+plan_node_agent_credential_binding = _AC.plan_node_agent_credential_binding
 affected_binding_consumers = _AC.affected_binding_consumers
+ssh_mux_enabled = _AC.ssh_mux_enabled
+ssh_control_dir = _AC.ssh_control_dir
+ssh_control_socket_path = _AC.ssh_control_socket_path
+ssh_mux_options = _AC.ssh_mux_options
+invalidate_control_sockets = _AC.invalidate_control_sockets
 
 
 def ssh_argv(
@@ -557,6 +573,9 @@ def ssh_argv(
     batch: bool,
     extra: list[str] | None = None,
     identity_file: Optional[str] = None,
+    credential_class: str = "admin",
+    agent_fingerprint: Optional[str] = None,
+    use_mux: bool = True,
 ) -> list[str]:
     """Build OpenSSH argv; remote operand is shlex.join'd in access.ssh_argv."""
     return _AC.ssh_argv(
@@ -567,6 +586,9 @@ def ssh_argv(
         batch=batch,
         extra=extra,
         identity_file=identity_file,
+        credential_class=credential_class,
+        agent_fingerprint=agent_fingerprint,
+        use_mux=use_mux,
     )
 
 
@@ -581,6 +603,9 @@ def ssh_run(
     identity_file: Optional[str] = None,
     timeout: float = SSH_TIMEOUT_SECONDS,
     max_stdout_bytes: Optional[int] = None,
+    credential_class: str = "admin",
+    agent_fingerprint: Optional[str] = None,
+    use_mux: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     return _AC.ssh_run(
         host,
@@ -592,6 +617,9 @@ def ssh_run(
         identity_file=identity_file,
         timeout=timeout,
         max_stdout_bytes=max_stdout_bytes,
+        credential_class=credential_class,
+        agent_fingerprint=agent_fingerprint,
+        use_mux=use_mux,
     )
 
 
@@ -2431,6 +2459,269 @@ def _apply_node_credential(
     return ref
 
 
+def _apply_node_agent_credential(
+    node: dict[str, Any],
+    purpose: str,
+    fingerprint: str,
+    *,
+    name: Optional[str] = None,
+) -> str:
+    """Plan (and if needed write) an agent binding, then point ``node`` at it."""
+    view = dict(node)
+    if name and not _optional_text(view.get("name")):
+        view["name"] = name
+    ref, needs_write = plan_node_agent_credential_binding(view, purpose, fingerprint)
+    if needs_write:
+        bind_agent(ref, fingerprint)
+    key = "admin_credential_ref" if purpose == "admin" else "observe_credential_ref"
+    node[key] = ref
+    if purpose == "admin":
+        node.pop("identity_file", None)
+    return ref
+
+
+def has_bound_observe_credential(node: dict[str, Any]) -> bool:
+    return bool(_optional_text(node.get("observe_credential_ref")))
+
+
+def sync_node_observer(
+    node: dict[str, Any],
+    *,
+    observe_ref: Optional[str] = None,
+    observe_user: Optional[str] = None,
+    extra: Optional[list[str]] = None,
+    fail_with_die: bool = True,
+) -> dict[str, Any]:
+    """Install/sync the bound ssh-ed25519 observe key onto the remote node."""
+
+    def _fail(message: str) -> None:
+        if fail_with_die:
+            die(message)
+        raise RuntimeError(message)
+
+    ref = _optional_text(observe_ref) or _optional_text(
+        node.get("observe_credential_ref")
+    )
+    if not ref:
+        _fail(f"{CODE_CREDENTIAL_UNBOUND}: node has no observe_credential_ref")
+        raise AssertionError("unreachable")
+    try:
+        pub_key = validate_observe_ref(ref)
+    except SystemExit as exc:
+        if fail_with_die:
+            raise
+        raise RuntimeError(str(exc)) from exc
+
+    raw_user = observe_user or _optional_text(node.get("observe_ssh_user")) or DEFAULT_OBSERVE_SSH_USER
+    obs_user = validate_ssh_user(raw_user)
+    if obs_user == "root":
+        _fail("observe user cannot be root")
+
+    admin_identity = node_identity_file_for_class(node, "admin")
+    port = int(node.get("ssh_port") or 22)
+    extra_opts = list(extra or [])
+    prov = load_provision_module()
+    priv_mode = prov._resolve_privilege_mode(
+        ssh_host=node["ssh_host"],
+        ssh_user=node["ssh_user"],
+        ssh_port=port,
+        identity_file=admin_identity,
+        extra=extra_opts,
+    )
+    fd, local_pub = tempfile.mkstemp(prefix="vcl-obs-", suffix=".pub")
+    remote_stage = ""
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(pub_key + "\n")
+        _chmod_private(Path(local_pub), 0o600)
+        remote_stage = prov._create_remote_stage(
+            ssh_host=node["ssh_host"],
+            ssh_user=node["ssh_user"],
+            ssh_port=port,
+            identity_file=admin_identity,
+            extra=extra_opts,
+        )
+        remote_pub = f"{remote_stage}/observer.pub"
+        push_proc = scp_run(
+            port=port,
+            src=local_pub,
+            dest=f"{node['ssh_user']}@{node['ssh_host']}:{remote_pub}",
+            extra=extra_opts,
+            identity_file=admin_identity,
+        )
+        if push_proc.returncode != 0:
+            _fail(f"observer key upload failed: {_ssh_failure_detail(push_proc)}")
+        install_cmd = prov._priv_argv(
+            priv_mode,
+            ["vcl", "observer", "install-key", "--file", remote_pub],
+        )
+        proc = ssh_run(
+            node["ssh_host"],
+            node["ssh_user"],
+            port,
+            install_cmd,
+            batch=True,
+            extra=extra_opts,
+            identity_file=admin_identity,
+            timeout=SSH_MUTATION_TIMEOUT_SECONDS,
+        )
+        if proc.returncode != 0:
+            _fail(f"remote observer install-key failed: {_ssh_failure_detail(proc)}")
+    finally:
+        try:
+            os.unlink(local_pub)
+        except OSError:
+            pass
+        if remote_stage:
+            try:
+                prov._cleanup_remote_stage(
+                    remote_stage,
+                    ssh_host=node["ssh_host"],
+                    ssh_user=node["ssh_user"],
+                    ssh_port=port,
+                    identity_file=admin_identity,
+                    extra=extra_opts,
+                )
+            except Exception:
+                pass
+    node["observe_credential_ref"] = ref
+    node["observe_ssh_user"] = obs_user
+    return {
+        "ok": True,
+        "node": node.get("name"),
+        "observe_credential_ref": ref,
+        "observe_ssh_user": obs_user,
+    }
+
+
+def _resolve_admin_source_args(
+    args: argparse.Namespace,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Validate and resolve admin credential flags without writing bindings.
+
+    Returns ``(kind, value, reg_identity_file)`` where ``kind`` is
+    ``identity_file`` | ``ref`` | ``agent`` | ``None``.
+    """
+    identity_raw = _optional_text(getattr(args, "identity_file", None))
+    admin_ref = _optional_text(getattr(args, "admin_credential_ref", None))
+    use_agent = bool(getattr(args, "agent", False))
+    fingerprint = _optional_text(getattr(args, "fingerprint", None))
+    if fingerprint and not use_agent:
+        die("--fingerprint requires --agent", 2)
+    count = sum(1 for item in (identity_raw, admin_ref, use_agent) if item)
+    if count > 1:
+        die("use at most one of --identity-file, --admin-credential-ref, or --agent", 2)
+    if admin_ref:
+        if not workspace_trust_active():
+            die("--admin-credential-ref requires an active workspace")
+        _require_bound_ref(admin_ref, "admin")
+        return "ref", admin_ref, None
+    if use_agent:
+        if not workspace_trust_active():
+            die("--agent requires an active workspace")
+        fp = _agent_fingerprint_from_args(args)
+        return "agent", fp, None
+    if identity_raw:
+        resolved = validate_identity_file(identity_raw, must_exist=True)
+        reg_id = None if workspace_trust_active() else resolved
+        return "identity_file", resolved, reg_id
+    return None, None, None
+
+
+@contextmanager
+def _temp_agent_selector_file(fingerprint: str) -> Iterator[Optional[str]]:
+    """Stage a temporary public-key selector file for pre-commit agent SSH."""
+    snapshot = read_agent_keys()
+    if snapshot.get("state") != "OK":
+        die(f"{CODE_AGENT_UNAVAILABLE}: {snapshot.get('detail') or 'SSH agent unavailable'}")
+    found = agent_key_by_fingerprint(snapshot["keys"], fingerprint)
+    if found is None:
+        die(f"{CODE_AGENT_KEY_MISSING}: {fingerprint} is not loaded in SSH agent")
+    fd, tmp_pub = tempfile.mkstemp(prefix="vcl-agent-", suffix=".pub")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(found["public_key"].strip() + "\n")
+        _chmod_private(Path(tmp_pub), 0o600)
+        yield tmp_pub
+    finally:
+        try:
+            os.unlink(tmp_pub)
+        except OSError:
+            pass
+
+
+@contextmanager
+def _ssh_identity_for_admin_source(
+    kind: Optional[str], value: Optional[str]
+) -> Iterator[Optional[str]]:
+    if kind == "identity_file":
+        yield value
+    elif kind == "ref" and value:
+        ident = resolve_node_identity({"admin_credential_ref": value}, "admin")
+        if ident.get("state") != "OK":
+            die(f"{ident.get('code') or 'ERROR'}: {ident.get('message') or 'credential unavailable'}")
+        yield ident["path"]
+    elif kind == "agent" and value:
+        with _temp_agent_selector_file(value) as pub_path:
+            yield pub_path
+    else:
+        yield None
+
+
+def _resolve_observe_source_args(
+    args: argparse.Namespace,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Validate observe credential flags (must yield ssh-ed25519) before remote ops.
+
+    Returns ``(obs_kind, obs_value, obs_user)`` where ``obs_kind`` is
+    ``ref`` | ``identity_file`` | ``agent`` | ``None``.
+    """
+    obs_ref = _optional_text(getattr(args, "observe_credential_ref", None))
+    obs_ident = _optional_text(getattr(args, "observe_identity_file", None))
+    obs_agent = bool(getattr(args, "observe_agent", False))
+    obs_fp = _optional_text(getattr(args, "observe_fingerprint", None))
+    obs_user = _optional_text(getattr(args, "observe_ssh_user", None))
+    if obs_fp and not obs_agent:
+        die("--observe-fingerprint requires --observe-agent", 2)
+    if sum(1 for item in (obs_ref, obs_ident, obs_agent) if item) > 1:
+        die(
+            "use at most one of --observe-credential-ref, "
+            "--observe-identity-file, or --observe-agent",
+            2,
+        )
+    if obs_user:
+        obs_user = validate_ssh_user(obs_user)
+        if obs_user == "root":
+            die("observe user cannot be root")
+    if obs_ref:
+        if not workspace_trust_active():
+            die("--observe-credential-ref requires an active workspace")
+        _require_bound_ref(obs_ref, "observe")
+        validate_observe_ref(obs_ref)
+        return "ref", obs_ref, obs_user
+    if obs_ident:
+        if not workspace_trust_active():
+            die("--observe-identity-file requires an active workspace")
+        resolved = validate_identity_file(obs_ident, must_exist=True)
+        try:
+            extract_identity_public_key(resolved)
+        except ValueError as exc:
+            die(str(exc))
+        return "identity_file", resolved, obs_user
+    if obs_agent:
+        if not workspace_trust_active():
+            die("--observe-agent requires an active workspace")
+        fp = _agent_fingerprint_from_args(
+            argparse.Namespace(fingerprint=obs_fp)
+        )
+        try:
+            public_key_for_binding({"type": AGENT_BINDING_TYPE, "fingerprint": fp})
+        except ValueError as exc:
+            die(str(exc))
+        return "agent", fp, obs_user
+    return None, None, obs_user
+
+
 def add_node(
     registry: dict[str, Any],
     *,
@@ -2441,6 +2732,8 @@ def add_node(
     ssh_port: int = 22,
     identity_file: Optional[str] = None,
     admin_credential_ref: Optional[str] = None,
+    observe_credential_ref: Optional[str] = None,
+    observe_ssh_user: Optional[str] = None,
     enabled: bool = True,
 ) -> dict[str, Any]:
     validate_node_id(node_id)
@@ -2469,6 +2762,15 @@ def add_node(
     if admin_credential_ref:
         payload["admin_credential_ref"] = admin_credential_ref
         # observe_credential_ref must be set explicitly (Spec §7.2).
+    if observe_credential_ref:
+        payload["observe_credential_ref"] = observe_credential_ref
+    if observe_ssh_user:
+        obs_user = validate_ssh_user(observe_ssh_user)
+        if obs_user == "root":
+            die("observe user cannot be root")
+        payload["observe_ssh_user"] = obs_user
+    elif observe_credential_ref or not workspace_trust_active():
+        payload["observe_ssh_user"] = DEFAULT_OBSERVE_SSH_USER
     record = normalize_node(
         payload,
         index=len(registry.get("nodes") or []),
@@ -2545,23 +2847,56 @@ def _node_identity_binding(
     return ssh_identity, reg_identity
 
 
+def _commit_admin_and_observe_refs(
+    name: str,
+    admin_kind: Optional[str],
+    admin_val: Optional[str],
+    obs_kind: Optional[str],
+    obs_val: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Allocate and bind copy-on-write refs at commit time (FR-01)."""
+    admin_ref: Optional[str] = None
+    if admin_kind == "ref" and admin_val:
+        admin_ref = admin_val
+    elif admin_kind == "identity_file" and admin_val and workspace_trust_active():
+        admin_ref = _commit_node_credential_ref(name, "admin", admin_val)
+    elif admin_kind == "agent" and admin_val:
+        admin_ref = allocate_node_credential_ref(name, "admin")
+        bind_agent(admin_ref, admin_val)
+
+    obs_ref: Optional[str] = None
+    if obs_kind == "ref" and obs_val:
+        obs_ref = obs_val
+    elif obs_kind == "identity_file" and obs_val:
+        obs_ref = _commit_node_credential_ref(name, "observe", obs_val)
+    elif obs_kind == "agent" and obs_val:
+        obs_ref = allocate_node_credential_ref(name, "observe")
+        bind_agent(obs_ref, obs_val)
+    return admin_ref, obs_ref
+
+
 @with_fleet_op_lock
 def cmd_node_adopt(args: argparse.Namespace) -> int:
     """SSH identity verify + register (D49). Non-interactive requires --host-key (D34)."""
     ssh_host, ssh_user, ssh_port = parse_ssh_target(args.host, args.user, args.port)
-    ssh_identity, reg_identity = _node_identity_binding(args)
+    admin_kind, admin_val, reg_identity = _resolve_admin_source_args(args)
+    obs_kind, obs_val, obs_user = _resolve_observe_source_args(args)
+    want_sync_observer = bool(getattr(args, "sync_observer", False)) or (obs_kind is not None)
+    if bool(getattr(args, "sync_observer", False)) and obs_kind is None:
+        die("--sync-observer requires an observe credential (--observe-credential-ref, --observe-identity-file, or --observe-agent)", 2)
     extra, batch = prepare_ssh_host_key(
         ssh_host, ssh_port, getattr(args, "host_key", None)
     )
-    proc = ssh_run(
-        ssh_host,
-        ssh_user,
-        ssh_port,
-        ["vcl", "identity", "--json"],
-        batch=batch,
-        extra=extra,
-        identity_file=ssh_identity,
-    )
+    with _ssh_identity_for_admin_source(admin_kind, admin_val) as ssh_identity:
+        proc = ssh_run(
+            ssh_host,
+            ssh_user,
+            ssh_port,
+            ["vcl", "identity", "--json"],
+            batch=batch,
+            extra=extra,
+            identity_file=ssh_identity,
+        )
     if proc.returncode != 0:
         detail = _ssh_failure_detail(proc)
         if _is_host_key_failure(detail):
@@ -2578,12 +2913,10 @@ def cmd_node_adopt(args: argparse.Namespace) -> int:
     registry = load_registry()
     # FR-01: bind only after the remote identity verified, and only then let
     # the registry reference the ref.
-    admin_ref = (
-        _commit_node_credential_ref(args.name, "admin", ssh_identity)
-        if ssh_identity and workspace_trust_active()
-        else None
+    admin_ref, obs_ref = _commit_admin_and_observe_refs(
+        args.name, admin_kind, admin_val, obs_kind, obs_val
     )
-    add_node(
+    record = add_node(
         registry,
         node_id=node_id,
         name=args.name,
@@ -2592,7 +2925,16 @@ def cmd_node_adopt(args: argparse.Namespace) -> int:
         ssh_port=ssh_port,
         identity_file=reg_identity,
         admin_credential_ref=admin_ref,
+        observe_credential_ref=obs_ref,
+        observe_ssh_user=obs_user,
     )
+    if want_sync_observer and obs_ref:
+        sync_node_observer(
+            record,
+            observe_ref=obs_ref,
+            observe_user=obs_user,
+            extra=extra,
+        )
     save_registry(None, registry)
     sys.stdout.write(f"Registered {args.name}\n")
     return 0
@@ -2602,7 +2944,10 @@ def cmd_node_adopt(args: argparse.Namespace) -> int:
 def cmd_node_register(args: argparse.Namespace) -> int:
     """Registry-only register; no SSH (D49)."""
     ssh_host, ssh_user, ssh_port = parse_ssh_target(args.host, args.user, args.port)
-    ssh_identity, reg_identity = _node_identity_binding(args)
+    if getattr(args, "sync_observer", False):
+        die("--sync-observer cannot be used with --offline register", 2)
+    admin_kind, admin_val, reg_identity = _resolve_admin_source_args(args)
+    obs_kind, obs_val, obs_user = _resolve_observe_source_args(args)
     node_id = getattr(args, "node_id", None)
     if not node_id:
         if getattr(args, "offline", False):
@@ -2610,10 +2955,8 @@ def cmd_node_register(args: argparse.Namespace) -> int:
         die("register requires --node-id UUID", 2)
     registry = load_registry()
     # FR-01: no SSH here, so the binding is committed at registry-write time.
-    admin_ref = (
-        _commit_node_credential_ref(args.name, "admin", ssh_identity)
-        if ssh_identity and workspace_trust_active()
-        else None
+    admin_ref, obs_ref = _commit_admin_and_observe_refs(
+        args.name, admin_kind, admin_val, obs_kind, obs_val
     )
     add_node(
         registry,
@@ -2624,6 +2967,8 @@ def cmd_node_register(args: argparse.Namespace) -> int:
         ssh_port=ssh_port,
         identity_file=reg_identity,
         admin_credential_ref=admin_ref,
+        observe_credential_ref=obs_ref,
+        observe_ssh_user=obs_user,
     )
     save_registry(None, registry)
     sys.stdout.write(f"Registered {args.name}\n")
@@ -2641,15 +2986,28 @@ def cmd_node_add(args: argparse.Namespace) -> int:
 def cmd_node_provision(args: argparse.Namespace) -> int:
     """Fresh VPS install+verify+register via lib/provision.py (D33/D35)."""
     ssh_host, ssh_user, ssh_port = parse_ssh_target(args.host, args.user, args.port)
-    ssh_identity, _reg_identity = _node_identity_binding(args)
+    admin_kind, admin_val, _reg_identity = _resolve_admin_source_args(args)
+    obs_kind, obs_val, obs_user = _resolve_observe_source_args(args)
     # FR-01: plan the ref now (no binding yet); the workspace binding is
     # written inside run_provision at registry-commit time, after install and
     # remote verify succeeded.
     admin_ref: Optional[str] = None
     bind_admin_at_commit = False
-    if ssh_identity and workspace_trust_active():
+    admin_agent_fp: Optional[str] = None
+    if admin_kind == "ref" and admin_val:
+        admin_ref = admin_val
+    elif admin_kind == "identity_file" and admin_val and workspace_trust_active():
         admin_ref = allocate_node_credential_ref(args.name, "admin")
         bind_admin_at_commit = True
+    elif admin_kind == "agent" and admin_val:
+        admin_ref = allocate_node_credential_ref(args.name, "admin")
+        bind_admin_at_commit = True
+        admin_agent_fp = admin_val
+
+    obs_ref = obs_val if obs_kind == "ref" else None
+    obs_ident_file = obs_val if obs_kind == "identity_file" else None
+    obs_agent_fp = obs_val if obs_kind == "agent" else None
+
     vcl = _optional_text(getattr(args, "vcl_server", None)) or os.environ.get(
         "VCL_SERVER"
     )
@@ -2662,23 +3020,29 @@ def cmd_node_provision(args: argparse.Namespace) -> int:
             "legacy seed requires --legacy-vless-uri-file, "
             "--legacy-reality-private-key-file, and --legacy-user-tag together"
         )
-    # identity_file is the SSH path; run_provision commits F7-3 correctly when
-    # admin_credential_ref is set (plan's reg_identity-only pass would drop -i).
-    doc = load_provision_module().run_provision(
-        name=args.name,
-        ssh_host=ssh_host,
-        ssh_user=ssh_user,
-        ssh_port=ssh_port,
-        identity_file=ssh_identity,
-        host_key=getattr(args, "host_key", None),
-        admin_credential_ref=admin_ref,
-        bind_admin_at_commit=bind_admin_at_commit,
-        vcl_server=vcl,
-        skip_sync=bool(getattr(args, "no_sync", False)),
-        legacy_uri_file=legacy_uri,
-        legacy_private_key_file=legacy_key,
-        legacy_user_tag=legacy_tag,
-    )
+    with _ssh_identity_for_admin_source(admin_kind, admin_val) as ssh_identity:
+        # identity_file is the SSH path; run_provision commits F7-3 correctly when
+        # admin_credential_ref is set (plan's reg_identity-only pass would drop -i).
+        doc = load_provision_module().run_provision(
+            name=args.name,
+            ssh_host=ssh_host,
+            ssh_user=ssh_user,
+            ssh_port=ssh_port,
+            identity_file=ssh_identity,
+            host_key=getattr(args, "host_key", None),
+            admin_credential_ref=admin_ref,
+            bind_admin_at_commit=bind_admin_at_commit,
+            admin_agent_fingerprint=admin_agent_fp,
+            observe_credential_ref=obs_ref,
+            observe_identity_file=obs_ident_file,
+            observe_agent_fingerprint=obs_agent_fp,
+            observe_ssh_user=obs_user,
+            vcl_server=vcl,
+            skip_sync=bool(getattr(args, "no_sync", False)),
+            legacy_uri_file=legacy_uri,
+            legacy_private_key_file=legacy_key,
+            legacy_user_tag=legacy_tag,
+        )
     if getattr(args, "as_json", False):
         sys.stdout.write(json.dumps(doc, indent=2) + "\n")
         if doc.get("state") == OP_PARTIAL:
@@ -2758,51 +3122,105 @@ def cmd_node_set(args: argparse.Namespace) -> int:
     identity_raw = _optional_text(getattr(args, "identity_file", None))
     clear_identity = bool(getattr(args, "clear_identity_file", False))
     admin_ref = _optional_text(getattr(args, "admin_credential_ref", None))
+    use_agent = bool(getattr(args, "agent", False))
+    fingerprint = _optional_text(getattr(args, "fingerprint", None))
     clear_admin = bool(getattr(args, "clear_admin_credential_ref", False))
     observe_ref = _optional_text(getattr(args, "observe_credential_ref", None))
     observe_identity = _optional_text(getattr(args, "observe_identity_file", None))
+    observe_agent = bool(getattr(args, "observe_agent", False))
+    observe_fp = _optional_text(getattr(args, "observe_fingerprint", None))
     observe_user = _optional_text(getattr(args, "observe_ssh_user", None))
     clear_observe = bool(getattr(args, "clear_observe_credential_ref", False))
+    clear_observe_user = bool(getattr(args, "clear_observe_ssh_user", False))
+    want_sync_observer = bool(getattr(args, "sync_observer", False))
     host = _optional_text(getattr(args, "host", None))
+    if fingerprint and not use_agent:
+        die("--fingerprint requires --agent", 2)
+    if observe_fp and not observe_agent:
+        die("--observe-fingerprint requires --observe-agent", 2)
     if identity_raw and clear_identity:
         die("use either --identity-file or --clear-identity-file")
-    if identity_raw and admin_ref:
-        die("use either --identity-file or --admin-credential-ref")
-    if admin_ref and clear_admin:
+    if sum(1 for item in (identity_raw, admin_ref, use_agent) if item) > 1:
+        die("use at most one of --identity-file, --admin-credential-ref, or --agent")
+    if (admin_ref or use_agent) and clear_admin:
         die("cannot clear admin credential while setting it")
-    if observe_ref and observe_identity:
-        die("use either --observe-credential-ref or --observe-identity-file")
-    if (observe_ref or observe_identity) and clear_observe:
+    if sum(1 for item in (observe_ref, observe_identity, observe_agent) if item) > 1:
+        die("use at most one of --observe-credential-ref, --observe-identity-file, or --observe-agent")
+    if (observe_ref or observe_identity or observe_agent) and clear_observe:
         die("cannot clear observe credential while setting it")
+    if observe_user and clear_observe_user:
+        die("cannot clear observe SSH user while setting it")
     if (
         not host
         and not identity_raw
         and not clear_identity
         and not admin_ref
+        and not use_agent
         and not clear_admin
         and not observe_ref
         and not observe_identity
+        and not observe_agent
         and not observe_user
         and not clear_observe
+        and not clear_observe_user
+        and not want_sync_observer
     ):
         die(
             "node set requires --host and/or --identity-file/--clear-identity-file "
-            "and/or --admin-credential-ref/--clear-admin-credential-ref "
-            "and/or --observe-credential-ref/--observe-identity-file/"
-            "--clear-observe-credential-ref"
+            "and/or --admin-credential-ref/--agent/--clear-admin-credential-ref "
+            "and/or --observe-credential-ref/--observe-identity-file/--observe-agent/"
+            "--clear-observe-credential-ref/--sync-observer"
         )
+    if observe_ref:
+        _require_bound_ref(observe_ref, "observe")
+        validate_observe_ref(observe_ref)
+    if observe_identity:
+        if not workspace_trust_active():
+            die("--observe-identity-file requires an active workspace")
+        resolved_obs_id = validate_identity_file(observe_identity, must_exist=True)
+        try:
+            extract_identity_public_key(resolved_obs_id)
+        except ValueError as exc:
+            die(str(exc))
+    resolved_obs_fp: Optional[str] = None
+    if observe_agent:
+        if not workspace_trust_active():
+            die("--observe-agent requires an active workspace")
+        resolved_obs_fp = _agent_fingerprint_from_args(
+            argparse.Namespace(fingerprint=observe_fp)
+        )
+        try:
+            public_key_for_binding(
+                {"type": AGENT_BINDING_TYPE, "fingerprint": resolved_obs_fp}
+            )
+        except ValueError as exc:
+            die(str(exc))
+
+    resolved_admin_fp: Optional[str] = None
+    if use_agent:
+        if not workspace_trust_active():
+            die("--agent requires an active workspace")
+        resolved_admin_fp = _agent_fingerprint_from_args(args)
+
     registry = load_registry()
     if host:
         set_host(registry, args.name, host, user=args.user, port=args.port)
     node = require_node(registry, args.name)
+    if clear_observe or clear_observe_user:
+        node.pop("observe_ssh_user", None)
     if observe_user:
-        node["observe_ssh_user"] = validate_ssh_user(observe_user)
+        obs_u = validate_ssh_user(observe_user)
+        if obs_u == "root":
+            die("observe user cannot be root")
+        node["observe_ssh_user"] = obs_u
     if clear_admin:
         node.pop("admin_credential_ref", None)
     elif admin_ref:
         _require_bound_ref(admin_ref, "admin")
         node["admin_credential_ref"] = admin_ref
         node.pop("identity_file", None)
+    elif resolved_admin_fp:
+        _apply_node_agent_credential(node, "admin", resolved_admin_fp)
     if clear_identity:
         node.pop("identity_file", None)
     elif identity_raw:
@@ -2817,12 +3235,19 @@ def cmd_node_set(args: argparse.Namespace) -> int:
     if clear_observe:
         node.pop("observe_credential_ref", None)
     elif observe_identity:
-        if not workspace_trust_active():
-            die("--observe-identity-file requires an active workspace")
         _apply_node_credential(node, "observe", observe_identity)
+        if not node.get("observe_ssh_user"):
+            node["observe_ssh_user"] = DEFAULT_OBSERVE_SSH_USER
+    elif resolved_obs_fp:
+        _apply_node_agent_credential(node, "observe", resolved_obs_fp)
+        if not node.get("observe_ssh_user"):
+            node["observe_ssh_user"] = DEFAULT_OBSERVE_SSH_USER
     elif observe_ref:
-        _require_bound_ref(observe_ref, "observe")
         node["observe_credential_ref"] = observe_ref
+        if not node.get("observe_ssh_user"):
+            node["observe_ssh_user"] = DEFAULT_OBSERVE_SSH_USER
+    if want_sync_observer:
+        sync_node_observer(node, observe_user=observe_user)
     save_registry(None, registry)
     sys.stdout.write(f"Updated {args.name}\n")
     return 0
@@ -3252,26 +3677,31 @@ def cmd_node_replace(args: argparse.Namespace) -> int:
     new_node = _node_view(
         node, ssh_host=new_host, ssh_user=new_user, ssh_port=new_port
     )
-    observe_ref = _optional_text(getattr(args, "observe_credential_ref", None))
+    obs_kind, obs_val, obs_user = _resolve_observe_source_args(args)
+    admin_kind, admin_val, reg_admin_ident = _resolve_admin_source_args(args)
     new_node.pop("observe_credential_ref", None)
-    if observe_ref:
-        resolved_observe = _AC.resolve_identity({"observe_credential_ref": observe_ref}, "observe")
-        if resolved_observe["state"] != "OK":
-            die("replacement observe credential is not usable; bind it explicitly before replacing")
-        new_node["observe_credential_ref"] = observe_ref
-    ident_path = _optional_text(getattr(args, "identity_file", None))
+    new_node.pop("observe_ssh_user", None)
+    if obs_kind == "ref" and obs_val:
+        new_node["observe_credential_ref"] = obs_val
     replace_admin_ref: Optional[str] = None
-    if ident_path:
-        resolved = validate_identity_file(ident_path, must_exist=True)
+    if admin_kind == "ref" and admin_val:
+        replace_admin_ref = admin_val
+        new_node["admin_credential_ref"] = admin_val
+        new_node.pop("identity_file", None)
+    elif admin_kind == "identity_file" and admin_val:
         if workspace_trust_active():
             # FR-01: give the new endpoint its own ref. The old ref stays
             # untouched so old_node keeps using the old key for the final
             # sync and backup below.
             replace_admin_ref = _apply_node_credential(
-                new_node, "admin", resolved, name=args.name
+                new_node, "admin", admin_val, name=args.name
             )
         else:
-            new_node["identity_file"] = resolved
+            new_node["identity_file"] = reg_admin_ident or admin_val
+    elif admin_kind == "agent" and admin_val:
+        replace_admin_ref = _apply_node_agent_credential(
+            new_node, "admin", admin_val, name=args.name
+        )
     old_instance_id = _cursor_instance_id(node["node_id"])
     from_backup = _optional_text(getattr(args, "from_backup", None))
 
@@ -3550,8 +3980,15 @@ def cmd_node_replace(args: argparse.Namespace) -> int:
     stored["ssh_user"] = new_user
     stored["ssh_port"] = new_port
     stored.pop("observe_credential_ref", None)
-    if observe_ref:
-        stored["observe_credential_ref"] = observe_ref
+    stored.pop("observe_ssh_user", None)
+    if obs_kind == "ref" and obs_val:
+        stored["observe_credential_ref"] = obs_val
+    elif obs_kind == "identity_file" and obs_val:
+        _apply_node_credential(stored, "observe", obs_val, name=args.name)
+    elif obs_kind == "agent" and obs_val:
+        _apply_node_agent_credential(stored, "observe", obs_val, name=args.name)
+    if obs_kind is not None:
+        stored["observe_ssh_user"] = obs_user or DEFAULT_OBSERVE_SSH_USER
     if replace_admin_ref:
         stored["admin_credential_ref"] = replace_admin_ref
         stored.pop("identity_file", None)
@@ -3564,6 +4001,13 @@ def cmd_node_replace(args: argparse.Namespace) -> int:
         stored["identity_file"] = new_node["identity_file"]
     stored["status"] = NODE_STATUS_ACTIVE
     stored["enabled"] = True
+    if obs_kind is not None and stored.get("observe_credential_ref"):
+        sync_node_observer(
+            stored,
+            observe_ref=stored["observe_credential_ref"],
+            observe_user=stored["observe_ssh_user"],
+            extra=extra,
+        )
     save_registry(None, registry)
 
     _disabled, kept, disable_err = disable_remote_users_except_last(old_node)
@@ -4099,6 +4543,23 @@ def ssh_remote_json(
     ``facts`` optionally receives the structured FR-04 classification
     (phase/code/state/retryable/summary/hint).
     """
+    if credential_class == "observe":
+        ssh_user = str(node.get("observe_ssh_user") or "").strip()
+        if not ssh_user or ssh_user == "root":
+            classified = load_ssh_transport_module().credential_failure_facts(
+                CODE_CREDENTIAL_UNBOUND,
+                credential_state=CODE_OBSERVE_USER_UNCONFIGURED,
+            )
+            if facts is not None:
+                facts.clear()
+                facts.update(classified)
+            return (
+                "FAIL",
+                None,
+                load_ssh_transport_module().operator_failure_text(classified),
+            )
+    else:
+        ssh_user = str(node.get("ssh_user") or "root")
     credential = resolve_node_identity(node, credential_class)
     if credential["state"] != "OK":
         classified = load_ssh_transport_module().credential_failure_facts(
@@ -4115,13 +4576,15 @@ def ssh_remote_json(
         )
     proc = ssh_run(
         node["ssh_host"],
-        node.get("observe_ssh_user", node["ssh_user"]) if credential_class == "observe" else node["ssh_user"],
+        ssh_user,
         node["ssh_port"],
         remote_cmd,
         batch=True,
         extra=extra,
         identity_file=credential["path"],
         timeout=timeout,
+        credential_class=credential_class,
+        agent_fingerprint=credential.get("fingerprint"),
     )
     raw_detail = _ssh_failure_detail(proc)
     classified = classify_ssh_failure(
@@ -6722,6 +7185,7 @@ def sync_full_one_node(
             node,
             ["vcl", "identity", "--json"],
             timeout=remaining_timeout(deadline, SSH_TIMEOUT_SECONDS),
+            credential_class="observe",
         )
     except BudgetExhausted:
         return budget_stop_result(
@@ -6848,6 +7312,7 @@ def sync_full_one_node(
             node,
             ["vcl", "identity", "--json"],
             timeout=remaining_timeout(deadline, SSH_TIMEOUT_SECONDS),
+            credential_class="observe",
         )
     except BudgetExhausted:
         return _snapshot_failure(
@@ -6895,6 +7360,7 @@ def sync_full_one_node(
             node,
             ["vcl", "status", "--json"],
             timeout=remaining_timeout(deadline, SSH_TIMEOUT_SECONDS),
+            credential_class="observe",
         )
         users, uerr = _list_users_on_node(
             node, timeout=remaining_timeout(deadline, SSH_TIMEOUT_SECONDS)
@@ -7400,6 +7866,231 @@ def load_node_upgrade_module() -> Any:
     return _NODE_UPGRADE_MOD
 
 
+def load_declarative_module() -> Any:
+    return _load_controller_sibling("vcl_declarative", "declarative.py")
+
+
+def _print_declarative_doc(doc: dict[str, Any], *, as_json: bool) -> None:
+    if as_json:
+        sys.stdout.write(json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+        return
+    schema = doc.get("schema")
+    if schema == "desired-diff/v1":
+        print(f"Desired Diff (workspace_revision={doc.get('workspace_revision')}): {doc.get('summary')}")
+        for n in doc.get("nodes") or []:
+            print(f"  {n['node_name']}: {n['state']} ({n.get('reason')})")
+        return
+    if schema == "operation/v1":
+        res = doc.get("result") or {}
+        print(f"Plan {doc.get('plan_id')} [{doc.get('action')}] status={res.get('status')} approved={(doc.get('approval') or {}).get('approved')}")
+        for ch in doc.get("changes") or []:
+            print(f"  - {ch.get('node_name')}: {ch.get('kind')} {ch.get('tag') or ch.get('field') or ''}")
+        return
+    sys.stdout.write(json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+
+
+def cmd_desired(args: argparse.Namespace) -> int:
+    dec = load_declarative_module()
+    sub = getattr(args, "desired_command", None)
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        if sub == "show":
+            doc = dec.get_desired_state(_FLEET_HOST)
+            _print_declarative_doc(doc, as_json=as_json)
+            return 0
+        if sub == "migrate":
+            if getattr(args, "rollback", False):
+                doc = dec.rollback_desired_migration(_FLEET_HOST)
+            else:
+                doc = dec.migrate_workspace_to_desired(_FLEET_HOST, force=bool(getattr(args, "force", False)))
+            _print_declarative_doc(doc, as_json=as_json)
+            return 0
+        if sub == "set-user":
+            enabled = not bool(getattr(args, "disable", False))
+            raw_nodes = getattr(args, "nodes", None)
+            node_list = [n.strip() for n in raw_nodes.split(",") if n.strip()] if raw_nodes else None
+            doc = dec.set_desired_user(
+                _FLEET_HOST,
+                args.tag,
+                enabled=enabled,
+                node_names=node_list,
+                display_name=getattr(args, "display_name", None),
+                department=getattr(args, "department", None),
+            )
+            _print_declarative_doc(doc, as_json=as_json)
+            return 0
+        if sub == "remove-user":
+            raw_nodes = getattr(args, "nodes", None)
+            node_list = [n.strip() for n in raw_nodes.split(",") if n.strip()] if raw_nodes else None
+            doc = dec.remove_desired_user(_FLEET_HOST, args.tag, node_names=node_list)
+            _print_declarative_doc(doc, as_json=as_json)
+            return 0
+        if sub == "set-node":
+            raw_extra = getattr(args, "manage_extra_users", None)
+            extra_bool = None if raw_extra is None else (raw_extra == "true")
+            doc = dec.set_desired_node_service(
+                _FLEET_HOST,
+                args.name,
+                port=getattr(args, "port", None),
+                reality_server_name=getattr(args, "sni", None),
+                server=getattr(args, "server", None),
+                manage_extra_users=extra_bool,
+            )
+            _print_declarative_doc(doc, as_json=as_json)
+            return 0
+    except (ValueError, RuntimeError) as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+            return 1
+        die(str(exc))
+    return 2
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    dec = load_declarative_module()
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        if getattr(args, "refresh", False):
+            dec.refresh_observed_nodes(_FLEET_HOST, node_name=getattr(args, "node", None))
+        doc = dec.compute_desired_diff(
+            _FLEET_HOST,
+            node_name=getattr(args, "node", None),
+            allow_remove_extra=bool(getattr(args, "allow_remove_extra", False)),
+        )
+        _print_declarative_doc(doc, as_json=as_json)
+        return 0
+    except (ValueError, RuntimeError) as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+            return 1
+        die(str(exc))
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    dec = load_declarative_module()
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        if getattr(args, "refresh", False):
+            dec.refresh_observed_nodes(_FLEET_HOST, node_name=getattr(args, "node", None))
+        doc = dec.build_reconcile_plan(
+            _FLEET_HOST,
+            node_name=getattr(args, "node", None),
+            allow_remove_extra=bool(getattr(args, "allow_remove_extra", False)),
+        )
+        _print_declarative_doc(doc, as_json=as_json)
+        return 0
+    except (ValueError, RuntimeError) as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+            return 1
+        die(str(exc))
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    dec = load_declarative_module()
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        rc, doc = dec.approve_plan(_FLEET_HOST, args.plan_id)
+        _print_declarative_doc(doc, as_json=as_json)
+        return rc
+    except (ValueError, RuntimeError) as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+            return 1
+        die(str(exc))
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    dec = load_declarative_module()
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        rc, doc = dec.apply_plan(_FLEET_HOST, args.plan_id, yes=bool(getattr(args, "yes", False)))
+        _print_declarative_doc(doc, as_json=as_json)
+        return rc
+    except (ValueError, RuntimeError) as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+            return 1
+        die(str(exc))
+
+
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    dec = load_declarative_module()
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        if getattr(args, "do_apply", False):
+            plan_id = getattr(args, "plan_id", None)
+            if not plan_id:
+                die("reconcile --apply requires --plan-id ID --yes (explicit plan & approve first)", 2)
+            rc, doc = dec.apply_plan(_FLEET_HOST, plan_id, yes=bool(getattr(args, "yes", False)))
+            _print_declarative_doc(doc, as_json=as_json)
+            return rc
+        if getattr(args, "refresh", False):
+            dec.refresh_observed_nodes(_FLEET_HOST, node_name=getattr(args, "node", None))
+        doc = dec.build_reconcile_plan(
+            _FLEET_HOST,
+            node_name=getattr(args, "node", None),
+            allow_remove_extra=bool(getattr(args, "allow_remove_extra", False)),
+        )
+        _print_declarative_doc(doc, as_json=as_json)
+        return 0
+    except (ValueError, RuntimeError) as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+            return 1
+        die(str(exc))
+
+
+def cmd_node_reconfigure(args: argparse.Namespace) -> int:
+    dec = load_declarative_module()
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        if getattr(args, "do_apply", False):
+            plan_id = getattr(args, "plan_id", None)
+            if not plan_id:
+                die("node reconfigure --apply requires --plan-id ID --yes", 2)
+            rc, doc = dec.apply_plan(_FLEET_HOST, plan_id, yes=bool(getattr(args, "yes", False)))
+            _print_declarative_doc(doc, as_json=as_json)
+            return rc
+        port = getattr(args, "port", None)
+        sni = getattr(args, "sni", None)
+        server = getattr(args, "server", None)
+        if port is None and sni is None and server is None:
+            die("node reconfigure requires at least one of --port, --sni, or --server (or --apply --plan-id ID --yes)", 2)
+        if getattr(args, "refresh", False):
+            dec.refresh_observed_nodes(_FLEET_HOST, node_name=args.name)
+        dec.set_desired_node_service(
+            _FLEET_HOST,
+            args.name,
+            port=port,
+            reality_server_name=sni,
+            server=server,
+        )
+        doc = dec.build_reconcile_plan(
+            _FLEET_HOST,
+            node_name=args.name,
+            operation_type="node.reconfigure",
+        )
+        _print_declarative_doc(doc, as_json=as_json)
+        return 0
+    except (ValueError, RuntimeError) as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+            return 1
+        die(str(exc))
+
+
+_BATCH_CMD_TO_SECTION = {
+    ("vcl", "capabilities", "--json"): "capabilities",
+    ("vcl", "identity", "--json"): "identity",
+    ("vcl", "telemetry", "snapshot", "--json"): "telemetry",
+    ("vcl", "telemetry", "audit", "--json"): "audit",
+    ("vcl", "telemetry", "users", "--json"): "users",
+    ("vcl", "inspect", "--json"): "inspect",
+    ("vcl", "status", "--json"): "status",
+}
+
+
 def observation_ssh_json(
     node: dict[str, Any],
     remote_cmd: list[str],
@@ -7413,6 +8104,14 @@ def observation_ssh_json(
     facts: Optional[dict[str, Any]] = None,
 ) -> tuple[str, Optional[dict[str, Any]], str]:
     transport = load_ssh_transport_module()
+    cap = max_stdout_bytes
+    if cap is None and remote_cmd[:3] == ["vcl", "telemetry", "batch"]:
+        cap = MAX_OBSERVER_BATCH_STDOUT_BYTES
+    ident_resolver = (
+        resolve_node_identity
+        if node_identity_file_for_class is _AC.node_identity_file_for_class
+        else None
+    )
     return transport.ssh_remote_json_for_class(
         node=node,
         remote_cmd=remote_cmd,
@@ -7424,8 +8123,9 @@ def observation_ssh_json(
         extra=extra,
         require_exit_0=require_exit_0,
         unsupported_on_missing_command=unsupported_on_missing_command,
-        max_stdout_bytes=max_stdout_bytes,
+        max_stdout_bytes=cap,
         facts=facts,
+        resolve_identity=ident_resolver,
     )
 
 
@@ -7454,6 +8154,131 @@ def fetch_node_capabilities(
     return caps_mod.fetch_capabilities(node, ssh_json=_ssh_json)
 
 
+def _fetch_node_telemetry_batch(
+    node: dict[str, Any],
+    *,
+    credential_class: str = "observe",
+    timeout: float = SSH_TIMEOUT_SECONDS,
+    with_inspection: bool = False,
+) -> Optional[dict[str, Any]]:
+    batch_cmd = (
+        ["vcl", "telemetry", "batch", "--with-inspect", "--json"]
+        if with_inspection
+        else ["vcl", "telemetry", "batch", "--json"]
+    )
+    batch_facts: dict[str, Any] = {}
+    state, payload, detail = observation_ssh_json(
+        node,
+        batch_cmd,
+        credential_class=credential_class,
+        timeout=timeout,
+        unsupported_on_missing_command=True,
+        max_stdout_bytes=MAX_OBSERVER_BATCH_STDOUT_BYTES,
+        facts=batch_facts,
+    )
+    if state in ("AUTH_FAILED", "TIMEOUT") or batch_facts.get("phase") == "credential":
+        out_state = state if state in ("AUTH_FAILED", "TIMEOUT") else "ERROR"
+        res: dict[str, Any] = {
+            "state": out_state,
+            "schema": "telemetry/v1",
+            "detail": batch_facts.get("summary") or detail or "telemetry batch failed",
+            "credential_class": credential_class,
+        }
+        if batch_facts.get("phase"):
+            res["phase"] = batch_facts["phase"]
+        if batch_facts.get("code"):
+            res["reason"] = batch_facts["code"]
+        if batch_facts.get("hint"):
+            res["hint"] = batch_facts["hint"]
+        if batch_facts.get("credential_state"):
+            res["credential_state"] = batch_facts["credential_state"]
+        return res
+    if (
+        state != "OK"
+        or not isinstance(payload, dict)
+        or payload.get("schema") != "observer-batch/v1"
+        or not isinstance(payload.get("sections"), dict)
+    ):
+        return None
+    sections = payload["sections"]
+
+    def _batch_ssh_json(**kwargs: Any) -> tuple[str, Optional[dict[str, Any]], str]:
+        sec_name = _BATCH_CMD_TO_SECTION.get(tuple(kwargs.get("remote_cmd") or []))
+        if sec_name is None or sec_name not in sections:
+            return "UNSUPPORTED", None, "section missing from observer-batch/v1"
+        sec = sections[sec_name]
+        if not isinstance(sec, dict):
+            return "ERROR", None, f"invalid {sec_name} section"
+        sec_state = str(sec.get("state") or ("OK" if sec.get("ok") else "ERROR"))
+        if sec_state == "OVERSIZE":
+            sec_state = "ERROR"
+        elif sec_state not in ("OK", "UNSUPPORTED", "AUTH_FAILED", "TIMEOUT", "ERROR"):
+            sec_state = "ERROR"
+        sec_payload = sec.get("payload")
+        if not isinstance(sec_payload, dict):
+            sec_payload = None
+        sec_err = str(sec.get("error") or "")
+        out_facts = kwargs.get("facts")
+        if isinstance(out_facts, dict):
+            out_facts.clear()
+            if sec_state != "OK":
+                out_facts.update(
+                    {
+                        "phase": sec_name,
+                        "code": sec_state if sec_state in ("TIMEOUT", "UNSUPPORTED") else "REMOTE_ERROR",
+                        "state": sec_state,
+                        "summary": sec_err or f"{sec_name} failed in batch",
+                    }
+                )
+        max_bytes = kwargs.get("max_stdout_bytes")
+        if max_bytes is not None and isinstance(sec_payload, dict):
+            raw = json.dumps(sec_payload, separators=(",", ":"), ensure_ascii=False)
+            if len(raw.encode("utf-8")) > int(max_bytes):
+                return "ERROR", None, f"response exceeds {max_bytes} bytes"
+        if sec_state == "OK" and kwargs.get("require_exit_0") and int(sec.get("rc") or 0) != 0:
+            return "ERROR", sec_payload, sec_err or f"remote exit {sec.get('rc')}"
+        return sec_state, sec_payload, sec_err
+
+    caps_mod = load_observation_capabilities_module()
+    caps = caps_mod.fetch_capabilities(node, ssh_json=_batch_ssh_json)
+    tel_mod = load_observation_telemetry_module()
+    result = tel_mod.fetch_telemetry(node, capabilities=caps, ssh_json=_batch_ssh_json)
+    result["capabilities"] = list(caps.get("capabilities") or [])
+    if result.get("state") == "OK" and "audit-health/v1" in (caps.get("capabilities") or []):
+        audit_module = _load_controller_sibling("vcl_observation_audit_health", "observation/audit_health.py")
+        try:
+            result["audit_health"] = audit_module.fetch(
+                node,
+                capabilities=caps,
+                instance_id=result["snapshot"]["instance_id"],
+                ssh_json=_batch_ssh_json,
+            )
+        except (Exception, SystemExit):
+            result["audit_health"] = {"state": "ERROR"}
+    if result.get("state") == "OK" and "user-traffic/v1" in (caps.get("capabilities") or []):
+        user_module = _load_controller_sibling("vcl_observation_user_traffic", "observation/user_traffic.py")
+        try:
+            result["user_traffic"] = user_module.fetch(
+                node,
+                capabilities=caps,
+                instance_id=result["snapshot"]["instance_id"],
+                ssh_json=_batch_ssh_json,
+            )
+        except (Exception, SystemExit):
+            result["user_traffic"] = {"state": "ERROR"}
+    if with_inspection:
+        inspect_module = _load_controller_sibling("vcl_observation_inspection", "observation/inspection.py")
+        try:
+            result["inspection"] = inspect_module.fetch(
+                node,
+                capabilities=caps,
+                ssh_json=_batch_ssh_json,
+            )
+        except (Exception, SystemExit):
+            result["inspection"] = {"state": "ERROR"}
+    return result
+
+
 def fetch_node_telemetry(
     node: dict[str, Any],
     *,
@@ -7462,6 +8287,19 @@ def fetch_node_telemetry(
     timeout: float = SSH_TIMEOUT_SECONDS,
     with_inspection: bool = False,
 ) -> dict[str, Any]:
+    if capabilities is None or (
+        capabilities.get("state") == "OK"
+        and "observer-batch/v1" in (capabilities.get("capabilities") or [])
+    ):
+        batch_result = _fetch_node_telemetry_batch(
+            node,
+            credential_class=credential_class,
+            timeout=timeout,
+            with_inspection=with_inspection,
+        )
+        if batch_result is not None:
+            return batch_result
+
     import time
     deadline = time.monotonic() + timeout
     caps = (
@@ -8551,6 +9389,30 @@ def cmd_access_bind(args: argparse.Namespace) -> int:
     return 0
 
 
+@with_fleet_op_lock
+def cmd_access_sync_observer(args: argparse.Namespace) -> int:
+    registry = load_registry()
+    node = require_node(registry, args.name)
+    obs_ref = _optional_text(getattr(args, "observe_credential_ref", None))
+    obs_user = _optional_text(getattr(args, "observe_ssh_user", None))
+    if obs_ref:
+        _require_bound_ref(obs_ref, "observe")
+    result = sync_node_observer(
+        node,
+        observe_ref=obs_ref,
+        observe_user=obs_user,
+    )
+    save_registry(None, registry)
+    if getattr(args, "as_json", False):
+        sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    else:
+        sys.stdout.write(
+            f"synced observer key for {node['name']} "
+            f"(user={result['observe_ssh_user']} ref={result['observe_credential_ref']})\n"
+        )
+    return 0
+
+
 def cmd_access_verify(args: argparse.Namespace) -> int:
     report = verify_bindings_report()
     if getattr(args, "as_json", False):
@@ -8676,6 +9538,8 @@ def cmd_access_migrate(args: argparse.Namespace) -> int:
             bind_identity_file(ref, str(value))
         key = ADMIN_REF_KEY if purpose == "admin" else OBSERVE_REF_KEY
         node[key] = ref
+        if purpose == "observe" and not node.get("observe_ssh_user"):
+            node["observe_ssh_user"] = DEFAULT_OBSERVE_SSH_USER
         node.pop("identity_file", None)
         changed.append({"node": name, "purpose": purpose, "ref": ref})
     save_registry(None, registry)
@@ -8708,6 +9572,61 @@ def _add_json_flag(parser: argparse.ArgumentParser) -> None:
         dest="as_json",
         help="print JSON (schema_version 1)",
     )
+
+
+def _add_node_lifecycle_credential_args(
+    parser: argparse.ArgumentParser, *, with_sync_observer: bool = False
+) -> None:
+    parser.add_argument(
+        "--admin-credential-ref",
+        dest="admin_credential_ref",
+        help="assign an already-bound credential ref to the admin class",
+    )
+    parser.add_argument(
+        "--agent",
+        dest="agent",
+        action="store_true",
+        help="bind an admin key loaded in the local SSH agent",
+    )
+    parser.add_argument(
+        "--fingerprint",
+        dest="fingerprint",
+        help="SHA256:... agent key fingerprint for --agent",
+    )
+    parser.add_argument(
+        "--observe-credential-ref",
+        dest="observe_credential_ref",
+        help="assign an already-bound ssh-ed25519 credential ref to the observe class",
+    )
+    parser.add_argument(
+        "--observe-identity-file",
+        dest="observe_identity_file",
+        help="bind local ssh-ed25519 key as observe credential (workspace only)",
+    )
+    parser.add_argument(
+        "--observe-agent",
+        dest="observe_agent",
+        action="store_true",
+        help="bind an ssh-ed25519 observe key loaded in the local SSH agent",
+    )
+    parser.add_argument(
+        "--observe-fingerprint",
+        dest="observe_fingerprint",
+        help="SHA256:... agent key fingerprint for --observe-agent",
+    )
+    parser.add_argument(
+        "--observe-ssh-user",
+        "--observe-user",
+        dest="observe_ssh_user",
+        help="explicit restricted SSH username for observation (default: vincula-observer)",
+    )
+    if with_sync_observer:
+        parser.add_argument(
+            "--sync-observer",
+            dest="sync_observer",
+            action="store_true",
+            help="install/sync the bound ssh-ed25519 observe key onto the node",
+        )
 
 
 def _add_days_flag(parser: argparse.ArgumentParser) -> None:
@@ -8784,6 +9703,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="identity_file",
         help="local SSH private key; passed as -i with IdentitiesOnly=yes",
     )
+    _add_node_lifecycle_credential_args(p_add, with_sync_observer=True)
 
     p_adopt = node_sub.add_parser(
         "adopt",
@@ -8806,6 +9726,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="identity_file",
         help="local SSH private key; passed as -i with IdentitiesOnly=yes",
     )
+    _add_node_lifecycle_credential_args(p_adopt, with_sync_observer=True)
 
     p_prov = node_sub.add_parser(
         "provision",
@@ -8827,6 +9748,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="identity_file",
         help="local SSH private key; passed as -i with IdentitiesOnly=yes",
     )
+    _add_node_lifecycle_credential_args(p_prov, with_sync_observer=False)
     p_prov.add_argument(
         "--server",
         dest="vcl_server",
@@ -8880,6 +9802,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="identity_file",
         help="local SSH private key; workspace→credential binding (F7-3)",
     )
+    _add_node_lifecycle_credential_args(p_reg, with_sync_observer=True)
 
     node_sub.add_parser("list", help="list registered nodes")
 
@@ -8905,11 +9828,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="local SSH private key; creates a copy-on-write credential ref",
     )
     p_set.add_argument(
-        "--admin-credential-ref",
-        dest="admin_credential_ref",
-        help="assign an already-bound credential ref to the admin class",
-    )
-    p_set.add_argument(
         "--clear-admin-credential-ref",
         dest="clear_admin_credential_ref",
         action="store_true",
@@ -8922,25 +9840,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="remove the legacy identity_file field (does not clear a credential ref)",
     )
     p_set.add_argument(
-        "--observe-credential-ref",
-        dest="observe_credential_ref",
-        help=(
-            "assign an already-bound credential ref to the observe class "
-            "(may equal the admin ref)"
-        ),
-    )
-    p_set.add_argument("--observe-ssh-user", help="explicit restricted SSH username for observation only")
-    p_set.add_argument(
-        "--observe-identity-file",
-        dest="observe_identity_file",
-        help="bind local SSH key as observe credential (workspace only)",
-    )
-    p_set.add_argument(
         "--clear-observe-credential-ref",
         dest="clear_observe_credential_ref",
         action="store_true",
         help="remove observe_credential_ref from the node",
     )
+    p_set.add_argument(
+        "--clear-observe-ssh-user",
+        dest="clear_observe_ssh_user",
+        action="store_true",
+        help="remove observe_ssh_user from the node",
+    )
+    _add_node_lifecycle_credential_args(p_set, with_sync_observer=True)
 
     p_disable = node_sub.add_parser("disable", help="disable a registered node")
     p_disable.add_argument("name")
@@ -8974,7 +9885,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_replace.add_argument("name")
-    p_replace.add_argument("--observe-credential-ref", help="explicit observation identity for the new endpoint; old authorization is not reused")
     p_replace.add_argument("--host", required=True, help="new SSH hostname or IP")
     p_replace.add_argument(
         "--host-key",
@@ -8996,6 +9906,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="identity_file",
         help="local SSH private key for the new host (default: keep the old node's)",
     )
+    _add_node_lifecycle_credential_args(p_replace, with_sync_observer=False)
     p_replace.add_argument(
         "--json",
         action="store_true",
@@ -9037,6 +9948,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="confirm typed upgrade mutation",
     )
     _add_json_flag(p_upgrade_apply)
+
+    p_reconf = node_sub.add_parser(
+        "reconfigure",
+        help="R-03 typed service reconfiguration (port / REALITY SNI / server)",
+    )
+    p_reconf.add_argument("name", help="registered node name")
+    p_reconf.add_argument("--port", type=int, help="desired VLESS listen port (1..65535)")
+    p_reconf.add_argument("--sni", "--reality-server-name", dest="sni", help="desired REALITY server_name / handshake SNI")
+    p_reconf.add_argument("--server", help="desired advertised server host or IP")
+    p_reconf.add_argument("--plan", action="store_true", help="plan only (default)")
+    p_reconf.add_argument("--apply", dest="do_apply", action="store_true", help="apply an approved plan")
+    p_reconf.add_argument("--plan-id", dest="plan_id", help="plan ID to apply with --apply")
+    p_reconf.add_argument("--yes", action="store_true", help="confirm --apply mutation")
+    p_reconf.add_argument("--refresh", action="store_true", help="refresh live node observation before planning")
+    _add_json_flag(p_reconf)
 
     p_capabilities = sub.add_parser(
         "capabilities",
@@ -9697,6 +10623,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--fingerprint",
         help="SHA256:... agent key fingerprint (requires --agent; prompts on a TTY if omitted)",
     )
+    p_sync_obs = asub.add_parser(
+        "sync-observer",
+        help="install/update bound ssh-ed25519 observe key onto a node",
+    )
+    p_sync_obs.add_argument("name", help="registered node name")
+    p_sync_obs.add_argument(
+        "--observe-credential-ref",
+        dest="observe_credential_ref",
+        help="optional bound ssh-ed25519 credential ref to assign and install",
+    )
+    p_sync_obs.add_argument(
+        "--observe-user",
+        "--observe-ssh-user",
+        dest="observe_ssh_user",
+        help="explicit restricted SSH username for observation (default: vincula-observer)",
+    )
+    _add_json_flag(p_sync_obs)
 
     ws = sub.add_parser(
         "workspace",
@@ -9724,6 +10667,66 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="plan only (AC-4.0-M06); omit to execute (0.4.1)",
     )
+
+    p_desired = sub.add_parser("desired", help="authoritative Workspace Desired State (0.6.0)")
+    d_sub = p_desired.add_subparsers(dest="desired_command")
+    p_d_show = d_sub.add_parser("show", help="show validated Desired State")
+    _add_json_flag(p_d_show)
+    p_d_mig = d_sub.add_parser("migrate", help="migrate existing Workspace + cache to Desired State")
+    p_d_mig.add_argument("--force", action="store_true", help="re-import into Desired State")
+    p_d_mig.add_argument("--rollback", action="store_true", help="restore pre-migration backup")
+    _add_json_flag(p_d_mig)
+    p_d_su = d_sub.add_parser("set-user", help="declare or update a desired user")
+    p_d_su.add_argument("tag")
+    dg_su = p_d_su.add_mutually_exclusive_group()
+    dg_su.add_argument("--enable", action="store_true", help="enable user (default)")
+    dg_su.add_argument("--disable", action="store_true", help="disable user")
+    p_d_su.add_argument("--nodes", help="comma-separated node names (default: all deployments)")
+    p_d_su.add_argument("--display-name", dest="display_name")
+    p_d_su.add_argument("--department")
+    _add_json_flag(p_d_su)
+    p_d_ru = d_sub.add_parser("remove-user", help="remove user from desired state / node deployments")
+    p_d_ru.add_argument("tag")
+    p_d_ru.add_argument("--nodes", help="comma-separated node names (default: all deployments)")
+    _add_json_flag(p_d_ru)
+    p_d_sn = d_sub.add_parser("set-node", help="set desired R-03 node service parameters")
+    p_d_sn.add_argument("name", help="registered node name")
+    p_d_sn.add_argument("--port", type=int)
+    p_d_sn.add_argument("--sni", "--reality-server-name", dest="sni")
+    p_d_sn.add_argument("--server")
+    p_d_sn.add_argument("--manage-extra-users", choices=("true", "false"), dest="manage_extra_users")
+    _add_json_flag(p_d_sn)
+
+    p_diff = sub.add_parser("diff", help="6-state Desired vs Observed diff (MATCH/DRIFT/MISSING/EXTRA/DEGRADED/UNKNOWN)")
+    p_diff.add_argument("node", nargs="?")
+    p_diff.add_argument("--refresh", action="store_true")
+    p_diff.add_argument("--allow-remove-extra", action="store_true", dest="allow_remove_extra")
+    _add_json_flag(p_diff)
+
+    p_plan = sub.add_parser("plan", help="generate deterministic plan-only reconciliation")
+    p_plan.add_argument("node", nargs="?")
+    p_plan.add_argument("--refresh", action="store_true")
+    p_plan.add_argument("--allow-remove-extra", action="store_true", dest="allow_remove_extra")
+    _add_json_flag(p_plan)
+
+    p_approve = sub.add_parser("approve", help="explicitly approve a plan bound to workspace revision & config precondition")
+    p_approve.add_argument("plan_id")
+    _add_json_flag(p_approve)
+
+    p_apply = sub.add_parser("apply", help="execute an approved plan with precondition/PLAN_STALE check & LKG rollback")
+    p_apply.add_argument("plan_id")
+    p_apply.add_argument("--yes", action="store_true", help="confirm apply execution")
+    _add_json_flag(p_apply)
+
+    p_reconcile = sub.add_parser("reconcile", help="reconcile Desired State (default: plan-only)")
+    p_reconcile.add_argument("node", nargs="?")
+    p_reconcile.add_argument("--plan", action="store_true", help="plan only (default)")
+    p_reconcile.add_argument("--apply", dest="do_apply", action="store_true", help="apply approved --plan-id")
+    p_reconcile.add_argument("--plan-id", dest="plan_id")
+    p_reconcile.add_argument("--yes", action="store_true")
+    p_reconcile.add_argument("--refresh", action="store_true")
+    p_reconcile.add_argument("--allow-remove-extra", action="store_true", dest="allow_remove_extra")
+    _add_json_flag(p_reconcile)
 
     sub.add_parser("version", help="print vcl-fleet version")
     sub.add_parser("help", help="show this help")
@@ -9900,6 +10903,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     target=str(args.name),
                 )
             die(f"unknown node upgrade command: {u}", 2)
+        if sub == "reconfigure":
+            return cmd_node_reconfigure(args)
         die(f"unknown node command: {sub}", 2)
     if command == "capabilities":
         return cmd_capabilities(args)
@@ -10010,6 +11015,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             return cmd_access_agent_list(args)
         if sub == "bind":
             return cmd_access_bind(args)
+        if sub == "sync-observer":
+            return cmd_access_sync_observer(args)
         if sub == "verify":
             return cmd_access_verify(args)
         if sub == "migrate":
@@ -10033,6 +11040,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         if sub == "migrate":
             return cmd_workspace_migrate(args)
         die(f"unknown workspace command: {sub}", 2)
+    if command == "desired":
+        if getattr(args, "desired_command", None) is None:
+            parser.parse_args(["desired", "--help"])
+            return 2
+        return cmd_desired(args)
+    if command == "diff":
+        return cmd_diff(args)
+    if command == "plan":
+        return cmd_plan(args)
+    if command == "approve":
+        return cmd_approve(args)
+    if command == "apply":
+        return cmd_apply(args)
+    if command == "reconcile":
+        return cmd_reconcile(args)
     die(f"unknown command: {command}", 2)
     return 2
 

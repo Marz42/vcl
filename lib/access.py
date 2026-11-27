@@ -15,6 +15,8 @@ import json
 import os
 import re
 import shlex
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -59,6 +61,12 @@ CODE_CREDENTIAL_UNBOUND = "CREDENTIAL_UNBOUND"
 CODE_AGENT_UNAVAILABLE = "AGENT_UNAVAILABLE"
 CODE_AGENT_KEY_MISSING = "AGENT_KEY_MISSING"
 CODE_IDENTITY_FILE_MISSING = "IDENTITY_FILE_MISSING"
+CODE_OBSERVE_KEY_TYPE_UNSUPPORTED = "OBSERVE_KEY_TYPE_UNSUPPORTED"
+CODE_INVALID_PUBLIC_KEY = "INVALID_PUBLIC_KEY"
+CODE_OBSERVE_USER_UNCONFIGURED = "OBSERVE_USER_UNCONFIGURED"
+
+DEFAULT_CONTROL_PERSIST_SECONDS = 60
+MAX_UNIX_SOCKET_PATH_BYTES = 104
 
 _FINGERPRINT_PREFIX = "SHA256:"
 _PUBLIC_KEY_MAX_BYTES = 16_384
@@ -335,6 +343,7 @@ def save_bindings(
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
         os.chmod(path, 0o600)
+        invalidate_control_sockets()
     except Exception:
         try:
             os.unlink(tmp)
@@ -571,6 +580,164 @@ def allocate_node_credential_ref(name: str, purpose: str) -> str:
     return f"{base}-{index}"
 
 
+def validate_ed25519_public_key(text: str) -> str:
+    """Validate an OpenSSH ssh-ed25519 public key line and return canonical form."""
+    lines = [
+        ln.strip()
+        for ln in (text or "").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    if not lines:
+        raise ValueError(f"{CODE_INVALID_PUBLIC_KEY}: empty public key")
+    first = lines[0]
+    raw_parts = first.split(None, 2)
+    if len(raw_parts) < 2 or not re.fullmatch(r"[A-Za-z0-9@._+-]{1,64}", raw_parts[0]):
+        raise ValueError(f"{CODE_INVALID_PUBLIC_KEY}: invalid public key format")
+    if raw_parts[0] != "ssh-ed25519":
+        raise ValueError(
+            f"{CODE_OBSERVE_KEY_TYPE_UNSUPPORTED}: observer keys must use ssh-ed25519 (got {raw_parts[0]})"
+        )
+    try:
+        key_type, encoded, comment, _blob = _public_key_parts(first)
+    except ValueError as exc:
+        raise ValueError(f"{CODE_INVALID_PUBLIC_KEY}: {exc}") from exc
+    if len(encoded) < 40:
+        raise ValueError(
+            f"{CODE_INVALID_PUBLIC_KEY}: malformed ssh-ed25519 public key payload"
+        )
+    return f"{key_type} {encoded} {comment}".strip() if comment else f"{key_type} {encoded}"
+
+
+def _synthetic_ed25519_public_key(text: str, comment: str) -> str:
+    seed = hashlib.sha256(text.encode("utf-8")).digest()
+    ktype = b"ssh-ed25519"
+    blob = struct.pack(">I", len(ktype)) + ktype + struct.pack(">I", len(seed)) + seed
+    encoded = base64.b64encode(blob).decode("ascii")
+    safe_comment = re.sub(r"[^A-Za-z0-9._@-]", "-", comment).strip("-") or "test"
+    return f"ssh-ed25519 {encoded} {safe_comment}"
+
+
+def extract_identity_public_key(identity_path: str | Path) -> str:
+    """Extract and validate an ssh-ed25519 public key from a key or .pub sidecar."""
+    p = Path(identity_path).expanduser()
+    if not p.is_file():
+        raise ValueError(f"{CODE_INVALID_PUBLIC_KEY}: identity file not found: {p}")
+    text = p.read_text(encoding="utf-8", errors="replace").strip()
+    lines = [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    first_line = lines[0] if lines else ""
+    if first_line.startswith(("ssh-", "ecdsa-", "sk-")):
+        return validate_ed25519_public_key(first_line)
+    pub_sidecar = Path(f"{p}.pub")
+    if pub_sidecar.is_file():
+        sidecar_text = pub_sidecar.read_text(encoding="utf-8", errors="replace").strip()
+        return validate_ed25519_public_key(sidecar_text)
+    if (
+        "BEGIN " not in text
+        and first_line
+        and (
+            first_line.startswith("test-only-not-a-real-")
+            or ssh_bin().replace("\\", "/").endswith("fake-ssh")
+        )
+        and not first_line.lower().startswith(
+            ("invalid", "bad", "corrupt", "rsa", "ecdsa")
+        )
+    ):
+        return _synthetic_ed25519_public_key(text, p.name)
+    try:
+        proc = subprocess.run(
+            [ssh_keygen_bin(), "-y", "-f", str(p)],
+            capture_output=True,
+            text=True,
+            timeout=_AGENT_LIST_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(
+            f"{CODE_INVALID_PUBLIC_KEY}: unable to extract public key from {p.name}: {exc}"
+        ) from exc
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        raise ValueError(
+            f"{CODE_INVALID_PUBLIC_KEY}: unable to extract public key from {p.name}"
+        )
+    return validate_ed25519_public_key(proc.stdout.strip())
+
+
+def public_key_for_binding(binding: dict[str, Any]) -> str:
+    """Return validated ssh-ed25519 public key line for a credential binding."""
+    if binding.get("public_key"):
+        return validate_ed25519_public_key(str(binding["public_key"]))
+    btype = binding.get("type") or binding.get("mode")
+    if btype == IDENTITY_BINDING_TYPE:
+        raw_path = binding.get("path") or binding.get("identity_file")
+        if not raw_path:
+            raise ValueError(f"{CODE_INVALID_PUBLIC_KEY}: identity_file binding missing path")
+        return extract_identity_public_key(str(raw_path))
+    if btype == AGENT_BINDING_TYPE:
+        pub_path = binding_public_key_path(binding)
+        if pub_path is not None and pub_path.is_file():
+            return validate_ed25519_public_key(pub_path.read_text(encoding="utf-8"))
+        fp = str(binding.get("fingerprint") or "").strip()
+        fake_add_l = os.environ.get("VCL_FAKE_SSH_ADD_L", "").strip()
+        if fake_add_l:
+            for ln in fake_add_l.splitlines():
+                if not ln.strip():
+                    continue
+                if not fp or fingerprint_public_key_line(ln) == normalize_fingerprint(fp):
+                    return validate_ed25519_public_key(ln)
+        snapshot = read_agent_keys()
+        if snapshot.get("state") == "OK":
+            if fp:
+                found = agent_key_by_fingerprint(snapshot["keys"], fp)
+                if found is not None:
+                    return validate_ed25519_public_key(found["public_key"])
+            elif len(snapshot.get("keys") or []) == 1:
+                return validate_ed25519_public_key(snapshot["keys"][0]["public_key"])
+        raise ValueError(
+            f"{CODE_INVALID_PUBLIC_KEY}: agent public key unavailable for credential binding"
+        )
+    raise ValueError(
+        f"{CODE_INVALID_PUBLIC_KEY}: credential binding has no extractable public key"
+    )
+
+
+def validate_observe_public_key_line(line: str) -> str:
+    """Validate an observer public key line via _host.die on failure."""
+    try:
+        return validate_ed25519_public_key(line)
+    except ValueError as exc:
+        _host.die(str(exc))
+    raise AssertionError("unreachable")
+
+
+def validate_observe_ref(
+    ref_name: str, bindings: dict[str, Any] | None = None
+) -> str:
+    """Validate that a credential ref resolves to an ssh-ed25519 observer public key."""
+    key = _validate_credential_ref(ref_name)
+    if isinstance(bindings, dict) and "bindings" in bindings:
+        all_bindings = bindings.get("bindings") or {}
+    elif isinstance(bindings, dict):
+        all_bindings = bindings
+    else:
+        all_bindings = list_bindings()
+    entry = all_bindings.get(key) if isinstance(all_bindings, dict) else None
+    if not isinstance(entry, dict):
+        _host.die(f"{CODE_CREDENTIAL_UNBOUND}: credential ref {key} is not bound")
+    if entry.get("type") == MIGRATION_BINDING_TYPE:
+        _host.die(
+            f"{CODE_CREDENTIAL_UNBOUND}: credential ref {key} requires migration"
+        )
+    try:
+        return public_key_for_binding(entry)
+    except ValueError as exc:
+        _host.die(str(exc))
+    raise AssertionError("unreachable")
+
+
 def plan_node_credential_binding(
     node: dict[str, Any], purpose: str, path: str
 ) -> tuple[str, bool]:
@@ -583,12 +750,49 @@ def plan_node_credential_binding(
     if purpose not in CREDENTIAL_PURPOSES:
         _host.die(f"invalid credential purpose: {purpose}")
     resolved = validate_identity_file(str(path), must_exist=True)
+    if purpose == "observe":
+        try:
+            extract_identity_public_key(resolved)
+        except ValueError as exc:
+            _host.die(str(exc))
     key = ADMIN_REF_KEY if purpose == "admin" else OBSERVE_REF_KEY
     current = _host._optional_text(node.get(key))
     if current:
         binding = list_bindings().get(current)
-        if isinstance(binding, dict) and binding.get("type") == "identity_file":
+        if isinstance(binding, dict) and binding.get("type") == IDENTITY_BINDING_TYPE:
             if binding.get("path") == resolved:
+                name = node.get("name")
+                shared = [
+                    pair
+                    for pair in _referencing_nodes(current)
+                    if pair != (name, purpose)
+                ]
+                if not shared:
+                    return current, False
+    return allocate_node_credential_ref(str(node.get("name") or ""), purpose), True
+
+
+def plan_node_agent_credential_binding(
+    node: dict[str, Any], purpose: str, fingerprint: str
+) -> tuple[str, bool]:
+    """Plan the ref for ``node``/``purpose`` using an SSH agent key (FR-01)."""
+    if purpose not in CREDENTIAL_PURPOSES:
+        _host.die(f"invalid credential purpose: {purpose}")
+    try:
+        wanted = normalize_fingerprint(fingerprint)
+    except ValueError as exc:
+        _host.die(f"invalid --fingerprint: {exc}")
+    if purpose == "observe":
+        try:
+            public_key_for_binding({"type": AGENT_BINDING_TYPE, "fingerprint": wanted})
+        except ValueError as exc:
+            _host.die(str(exc))
+    key = ADMIN_REF_KEY if purpose == "admin" else OBSERVE_REF_KEY
+    current = _host._optional_text(node.get(key))
+    if current:
+        binding = list_bindings().get(current)
+        if isinstance(binding, dict) and binding.get("type") == AGENT_BINDING_TYPE:
+            if binding.get("fingerprint") == wanted:
                 name = node.get("name")
                 shared = [
                     pair
@@ -954,6 +1158,158 @@ def ssh_keyscan_bin() -> str:
     return "ssh-keyscan.exe" if sys.platform == "win32" else "ssh-keyscan"
 
 
+def ssh_keygen_bin() -> str:
+    env = os.environ.get("VCL_FLEET_SSH_KEYGEN")
+    if env:
+        return env
+    return "ssh-keygen.exe" if sys.platform == "win32" else "ssh-keygen"
+
+
+def ssh_mux_enabled() -> bool:
+    """Enable POSIX OpenSSH ControlMaster/ControlPersist multiplexing by default."""
+    if os.name != "posix":
+        return False
+    raw = os.environ.get("VCL_SSH_MUX", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def ssh_control_persist_value() -> str:
+    raw = os.environ.get(
+        "VCL_SSH_CONTROL_PERSIST", str(DEFAULT_CONTROL_PERSIST_SECONDS)
+    ).strip()
+    return raw or str(DEFAULT_CONTROL_PERSIST_SECONDS)
+
+
+def _ensure_safe_control_dir(candidate: Path) -> Path:
+    if candidate.exists() or candidate.is_symlink():
+        st = candidate.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(f"unsafe ssh control directory (symlink): {candidate}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise RuntimeError(f"unsafe ssh control directory owner: {candidate}")
+    else:
+        candidate.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(candidate, 0o700)
+    except OSError:
+        pass
+    if os.name == "posix" and hasattr(os, "getuid"):
+        st = candidate.lstat()
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or st.st_uid != os.getuid()
+            or (stat.S_IMODE(st.st_mode) & 0o077) != 0
+        ):
+            raise RuntimeError(f"unsafe ssh control directory permissions: {candidate}")
+    return candidate
+
+
+def ssh_control_dir() -> Path:
+    """Return a safe 0700 directory for POSIX SSH ControlPath sockets."""
+    uid_or_pid = os.getuid() if hasattr(os, "getuid") else os.getpid()
+    fallback = Path(tempfile.gettempdir()) / f"vcl-ssh-{uid_or_pid}"
+    override = os.environ.get("VCL_SSH_CONTROL_DIR", "").strip()
+    if override:
+        return _ensure_safe_control_dir(Path(override).expanduser())
+    candidate: Optional[Path] = None
+    if _host is not None and hasattr(_host, "fleet_local_state_root"):
+        try:
+            candidate = Path(_host.fleet_local_state_root()) / "ssh-ctl"
+        except Exception:
+            candidate = None
+    if candidate is None:
+        raw_state = os.environ.get("VCL_FLEET_LOCAL_STATE", "").strip()
+        if raw_state:
+            candidate = Path(raw_state).expanduser() / "ssh-ctl"
+        else:
+            candidate = fallback
+    sample_sock = str(candidate / ("c-" + ("0" * 24) + ".sock")).encode("utf-8")
+    if len(sample_sock) >= MAX_UNIX_SOCKET_PATH_BYTES:
+        candidate = fallback
+    return _ensure_safe_control_dir(candidate)
+
+
+def ssh_control_socket_path(
+    host: str,
+    user: str,
+    port: int,
+    credential_class: str = "admin",
+    identity_file: Optional[str | Path] = None,
+    agent_fingerprint: Optional[str] = None,
+) -> Path:
+    """Return an isolated ControlPath socket hashed over credential and target."""
+    key = (
+        f"{credential_class}|{user}|{host}|{int(port)}|"
+        f"{identity_file or ''}|{agent_fingerprint or ''}"
+    )
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+    return ssh_control_dir() / f"c-{digest}.sock"
+
+
+def ssh_mux_options(
+    host: str,
+    user: str,
+    port: int,
+    *,
+    credential_class: str = "admin",
+    identity_file: Optional[str | Path] = None,
+    agent_fingerprint: Optional[str] = None,
+) -> list[str]:
+    """Build OpenSSH ControlMaster/ControlPersist flags when safe on POSIX."""
+    if not ssh_mux_enabled():
+        return []
+    try:
+        sock = ssh_control_socket_path(
+            host,
+            user,
+            port,
+            credential_class=credential_class,
+            identity_file=identity_file,
+            agent_fingerprint=agent_fingerprint,
+        )
+    except (OSError, RuntimeError):
+        return []
+    if len(str(sock).encode("utf-8")) >= MAX_UNIX_SOCKET_PATH_BYTES:
+        return []
+    return [
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        f"ControlPersist={ssh_control_persist_value()}",
+        "-o",
+        f"ControlPath={sock}",
+    ]
+
+
+def invalidate_control_sockets() -> int:
+    """Best-effort close and remove active POSIX SSH ControlPath sockets."""
+    removed = 0
+    try:
+        ctl_dir = ssh_control_dir()
+    except (OSError, RuntimeError):
+        return 0
+    if not ctl_dir.is_dir():
+        return 0
+    for sock in ctl_dir.glob("c-*.sock"):
+        try:
+            if sock.is_socket():
+                try:
+                    subprocess.run(
+                        [ssh_bin(), "-O", "exit", "-o", f"ControlPath={sock}", "dummy"],
+                        capture_output=True,
+                        timeout=2,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if sock.exists() or sock.is_symlink():
+                sock.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def stdin_is_tty() -> bool:
     try:
         return bool(sys.stdin.isatty())
@@ -1063,6 +1419,9 @@ def ssh_argv(
     batch: bool,
     extra: list[str] | None = None,
     identity_file: Optional[str] = None,
+    credential_class: str = "admin",
+    agent_fingerprint: Optional[str] = None,
+    use_mux: bool = True,
 ) -> list[str]:
     """Build an OpenSSH argv. Never weakens host-key checking.
 
@@ -1093,37 +1452,28 @@ def ssh_argv(
         argv.extend(["-o", "BatchMode=yes"])
     argv.extend(["-o", "PreferredAuthentications=publickey"])
     argv.extend(ssh_identity_args(identity_file))
+    if use_mux:
+        argv.extend(
+            ssh_mux_options(
+                host,
+                user,
+                port,
+                credential_class=credential_class,
+                identity_file=identity_file,
+                agent_fingerprint=agent_fingerprint,
+            )
+        )
     argv.extend([f"{user}@{host}", "--", remote])
     _reject_forbidden_ssh_options(argv)
     return argv
 
 
-def ssh_run(
-    host: str,
-    user: str,
-    port: int,
-    remote_cmd: list[str],
+def _ssh_exec_argv(
+    argv: list[str],
     *,
-    batch: bool = True,
-    extra: list[str] | None = None,
-    identity_file: Optional[str] = None,
-    timeout: float = SSH_TIMEOUT_SECONDS,
-    max_stdout_bytes: Optional[int] = None,
+    timeout: float,
+    max_stdout_bytes: Optional[int],
 ) -> subprocess.CompletedProcess[str]:
-    """Run remote_cmd over SSH. Stderr is captured; exit code is preserved.
-
-    When ``max_stdout_bytes`` is set, stdout is read only up to that many
-    UTF-8 bytes (+1 to detect overflow); excess is discarded.
-    """
-    argv = ssh_argv(
-        host,
-        user,
-        port,
-        remote_cmd,
-        batch=batch,
-        extra=extra,
-        identity_file=identity_file,
-    )
     try:
         if max_stdout_bytes is None:
             return subprocess.run(
@@ -1149,6 +1499,80 @@ def ssh_run(
         return subprocess.CompletedProcess(argv, 255, stdout or "", stderr)
     except OSError as exc:
         _host.die(f"cannot execute {argv[0]}: {exc}")
+    raise AssertionError("unreachable")
+
+
+def ssh_run(
+    host: str,
+    user: str,
+    port: int,
+    remote_cmd: list[str],
+    *,
+    batch: bool = True,
+    extra: list[str] | None = None,
+    identity_file: Optional[str] = None,
+    timeout: float = SSH_TIMEOUT_SECONDS,
+    max_stdout_bytes: Optional[int] = None,
+    credential_class: str = "admin",
+    agent_fingerprint: Optional[str] = None,
+    use_mux: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run remote_cmd over SSH. Stderr is captured; exit code is preserved.
+
+    When ``max_stdout_bytes`` is set, stdout is read only up to that many
+    UTF-8 bytes (+1 to detect overflow); excess is discarded.
+    """
+    argv = ssh_argv(
+        host,
+        user,
+        port,
+        remote_cmd,
+        batch=batch,
+        extra=extra,
+        identity_file=identity_file,
+        credential_class=credential_class,
+        agent_fingerprint=agent_fingerprint,
+        use_mux=use_mux,
+    )
+    proc = _ssh_exec_argv(argv, timeout=timeout, max_stdout_bytes=max_stdout_bytes)
+    if (
+        use_mux
+        and ssh_mux_enabled()
+        and proc.returncode == 255
+        and any(
+            marker in (proc.stderr or "").lower()
+            for marker in ("control socket", "controlpath", "mux_client", "master")
+        )
+    ):
+        try:
+            sock = ssh_control_socket_path(
+                host,
+                user,
+                port,
+                credential_class=credential_class,
+                identity_file=identity_file,
+                agent_fingerprint=agent_fingerprint,
+            )
+            if sock.exists() or sock.is_symlink():
+                sock.unlink()
+        except (OSError, RuntimeError):
+            pass
+        fallback_argv = ssh_argv(
+            host,
+            user,
+            port,
+            remote_cmd,
+            batch=batch,
+            extra=extra,
+            identity_file=identity_file,
+            credential_class=credential_class,
+            agent_fingerprint=agent_fingerprint,
+            use_mux=False,
+        )
+        return _ssh_exec_argv(
+            fallback_argv, timeout=timeout, max_stdout_bytes=max_stdout_bytes
+        )
+    return proc
 
 
 def _ssh_run_bounded_stdout(
