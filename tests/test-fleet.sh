@@ -817,9 +817,9 @@ assert_success "load_audit_module resolves controller lib siblings" \
   grep -q 'def _controller_lib_dir(' "${PROJECT_DIR}/lib/vincula-fleet.py"
 
 VCL_FLEET_VERSION=$(grep -E '^VCL_FLEET_VERSION[[:space:]]*=' "${PROJECT_DIR}/lib/vincula-fleet.py"|head -1|sed -E 's/.*=[[:space:]]*"([^"]+)".*/\1/')
-assert_equal "CTRL 0.5.5" "0.5.5" "$VCL_FLEET_VERSION"
+assert_equal "CTRL 0.6.0" "0.6.0" "$VCL_FLEET_VERSION"
 VINCULA_NODE_VERSION=$(grep -E '^readonly VINCULA_VERSION=' "${PROJECT_DIR}/vincula.sh"|head -1|sed -E 's/.*=\"([^\"]+)\".*/\1/')
-assert_equal "NODE 0.5.5" "0.5.5" "$VINCULA_NODE_VERSION"
+assert_equal "NODE 0.6.0" "0.6.0" "$VINCULA_NODE_VERSION"
 assert_equal "vcl-fleet version" "vcl-fleet ${VCL_FLEET_VERSION}" \
   "$(python3 "${PROJECT_DIR}/bin/vcl-fleet" version)"
 assert_equal "vcl-fleet.py version" "vcl-fleet ${VCL_FLEET_VERSION}" \
@@ -1078,7 +1078,7 @@ def run_incomplete(extra: list[str]) -> tuple[int, str]:
 
 rc1, err1 = run_incomplete(["--legacy-vless-uri-file", str(uri_file)])
 assert rc1 != 0, err1
-assert "legacy seed requires" in err1
+assert "UNSUPPORTED: legacy seed" in err1
 assert priv not in err1 and "vless://" not in err1
 
 rc2, err2 = run_incomplete(
@@ -1090,7 +1090,7 @@ rc2, err2 = run_incomplete(
     ]
 )
 assert rc2 != 0, err2
-assert "legacy seed requires" in err2
+assert "UNSUPPORTED: legacy seed" in err2
 
 # installer argv carries paths only (never URI/key body)
 argv = prov.installer_remote_argv(
@@ -3588,7 +3588,7 @@ if (( verify_rc != 0 )); then
 else
   fail "verify three-fixture exits non-zero (sg FAIL) (rc=${verify_rc})"
 fi
-assert_success "verify reports lax version" grep -q '0.3.1' <<< "$verify_out"
+assert_success "verify reports lax version" grep -q '0.6.0' <<< "$verify_out"
 assert_success "verify reports lax node_id" grep -q "$LAX_REMOTE_NODE_ID" <<< "$verify_out"
 assert_success "verify reports lax instance_id" \
   grep -q 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' <<< "$verify_out"
@@ -3620,7 +3620,7 @@ need = [
 assert list(nodes["lax"]) == need, list(nodes["lax"])
 assert nodes["lax"]["ssh_reason"] is None  # FR-04 machine code, null on success
 assert nodes["lax"]["ok"] is True
-assert nodes["lax"]["vincula_version"] == "0.3.1"
+assert nodes["lax"]["vincula_version"] == "0.6.0"
 assert nodes["lax"]["node_id"] == lax_id
 assert nodes["lax"]["ssh"] == "OK"
 assert nodes["lax"]["proxy"] == "OK"
@@ -8016,7 +8016,7 @@ node_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 instance_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 lax = state / "lax"
 state_doc = {
-    "schema_version": 2, "project_version": "0.3.0",
+    "schema_version": 2, "project_version": "0.6.0",
     "sing_box_version": "1.13.18", "architecture": "amd64",
     "installed_at": "2026-08-16T00:00:00Z",
     "node": {
@@ -8042,7 +8042,7 @@ users = {"schema_version": 2, "users": [{
         "status": "active", "created_at": "2026-08-01T00:00:00Z", "revoked_at": None,
     }],
 }]}
-toml = """project_version = "0.3.0"
+toml = """project_version = "0.6.0"
 sing_box_version = "1.13.18"
 architecture = "amd64"
 node_id = "%s"
@@ -8062,7 +8062,7 @@ lax.mkdir(parents=True, exist_ok=True)
 (lax / "state.json").write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
 (lax / "users.json").write_text(json.dumps(users, indent=2) + "\n", encoding="utf-8")
 (lax / "config.toml").write_text(toml, encoding="utf-8")
-(lax / "VERSION").write_text("0.3.0\n", encoding="utf-8")
+(lax / "VERSION").write_text("0.6.0\n", encoding="utf-8")
 conn = acct.open_db(str(lax / "accounting.db"))
 conn.execute(
     """INSERT INTO connections (
@@ -8293,7 +8293,7 @@ node_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 instance_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 lax = state / "lax"
 state_doc = {
-    "schema_version": 2, "project_version": "0.3.0",
+    "schema_version": 2, "project_version": "0.6.0",
     "sing_box_version": "1.13.18", "architecture": "amd64",
     "installed_at": "2026-08-16T00:00:00Z",
     "node": {
@@ -8319,7 +8319,7 @@ users = {"schema_version": 2, "users": [{
         "status": "active", "created_at": "2026-08-01T00:00:00Z", "revoked_at": None,
     }],
 }]}
-toml = """project_version = "0.3.0"
+toml = """project_version = "0.6.0"
 sing_box_version = "1.13.18"
 architecture = "amd64"
 node_id = "%s"
@@ -8338,7 +8338,7 @@ billing_cycle_start_day = 1
 (lax / "state.json").write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
 (lax / "users.json").write_text(json.dumps(users, indent=2) + "\n", encoding="utf-8")
 (lax / "config.toml").write_text(toml, encoding="utf-8")
-(lax / "VERSION").write_text("0.3.0\n", encoding="utf-8")
+(lax / "VERSION").write_text("0.6.0\n", encoding="utf-8")
 conn = acct.open_db(str(lax / "accounting.db"))
 for i in range(1, 6):
     conn.execute(
@@ -8669,7 +8669,7 @@ node_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 instance_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 lax = state / "lax"
 state_doc = {
-    "schema_version": 2, "project_version": "0.3.0",
+    "schema_version": 2, "project_version": "0.6.0",
     "sing_box_version": "1.13.18", "architecture": "amd64",
     "installed_at": "2026-08-16T00:00:00Z",
     "node": {
@@ -8695,7 +8695,7 @@ users = {"schema_version": 2, "users": [{
         "status": "active", "created_at": "2026-08-01T00:00:00Z", "revoked_at": None,
     }],
 }]}
-toml = """project_version = "0.3.0"
+toml = """project_version = "0.6.0"
 sing_box_version = "1.13.18"
 architecture = "amd64"
 node_id = "%s"
@@ -8714,7 +8714,7 @@ billing_cycle_start_day = 1
 (lax / "state.json").write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
 (lax / "users.json").write_text(json.dumps(users, indent=2) + "\n", encoding="utf-8")
 (lax / "config.toml").write_text(toml, encoding="utf-8")
-(lax / "VERSION").write_text("0.3.0\n", encoding="utf-8")
+(lax / "VERSION").write_text("0.6.0\n", encoding="utf-8")
 conn = acct.open_db(str(lax / "accounting.db"))
 conn.execute(
     """INSERT INTO connections (
@@ -8799,7 +8799,7 @@ instance_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 other_id = "99999999-9999-4999-8999-999999999999"
 lax = state / "lax"
 state_doc = {
-    "schema_version": 2, "project_version": "0.3.0",
+    "schema_version": 2, "project_version": "0.6.0",
     "sing_box_version": "1.13.18", "architecture": "amd64",
     "installed_at": "2026-08-16T00:00:00Z",
     "node": {
@@ -8825,7 +8825,7 @@ users = {"schema_version": 2, "users": [{
         "status": "active", "created_at": "2026-08-01T00:00:00Z", "revoked_at": None,
     }],
 }]}
-toml = """project_version = "0.3.0"
+toml = """project_version = "0.6.0"
 sing_box_version = "1.13.18"
 architecture = "amd64"
 node_id = "%s"
@@ -8844,7 +8844,7 @@ billing_cycle_start_day = 1
 (lax / "state.json").write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
 (lax / "users.json").write_text(json.dumps(users, indent=2) + "\n", encoding="utf-8")
 (lax / "config.toml").write_text(toml, encoding="utf-8")
-(lax / "VERSION").write_text("0.3.0\n", encoding="utf-8")
+(lax / "VERSION").write_text("0.6.0\n", encoding="utf-8")
 conn = acct.open_db(str(lax / "accounting.db"))
 conn.execute(
     """INSERT INTO connections (
@@ -8884,7 +8884,7 @@ other_users["users"][0]["credentials"][0]["node_id"] = other_id
     (lax / "config.toml").read_text(encoding="utf-8").replace(node_id, other_id),
     encoding="utf-8",
 )
-(other_state / "VERSION").write_text("0.3.0\n", encoding="utf-8")
+(other_state / "VERSION").write_text("0.6.0\n", encoding="utf-8")
 shutil.copyfile(lax / "accounting.db", other_state / "accounting.db")
 mod.create_backup(other_state, other_state / "accounting.db", include_secrets=False, output=wrong)
 verified = mod.verify_archive(wrong)
@@ -13758,7 +13758,7 @@ result = prov.run_provision_preflight(
 )
 reality = [c for c in result["checks"] if c["id"] == "reality"]
 assert reality and reality[0]["status"] == "pass", result["checks"]
-assert "cloudflare.com" in reality[0]["detail"], reality[0]
+assert "https://www.apple.com/" in reality[0]["detail"], reality[0]
 PY
 
 assert_success "P2-6 reality preflight honors VCL_REALITY_HOST" \
@@ -13913,7 +13913,7 @@ assert rows and rows[0]["status"] == "pass" and "20687" in rows[0]["detail"], ro
 PY
 
 # --- 0.4.3 B3 payload resolve/verify (D51; AC-4.3-P01 / AC-4.2-04) ---
-B3_PAYLOAD_SRC="${PROJECT_DIR}/dist/vincula-node-0.5.5.tar.gz"
+B3_PAYLOAD_SRC="${PROJECT_DIR}/dist/vincula-node-0.6.0.tar.gz"
 if [[ ! -f "$B3_PAYLOAD_SRC" ]]; then
   assert_success "B3 build node release for payload tests" \
     bash "${PROJECT_DIR}/scripts/build-release.sh"
@@ -13945,22 +13945,22 @@ prov.run_provision = (
     )
 )(prov.run_provision)
 
-src = Path(project) / "dist" / "vincula-node-0.5.5.tar.gz"
+src = Path(project) / "dist" / "vincula-node-0.6.0.tar.gz"
 root = Path(tmp) / "b3-mismatch"
 root.mkdir(parents=True, exist_ok=True)
-tarball = root / "vincula-node-0.5.5.tar.gz"
+tarball = root / "vincula-node-0.6.0.tar.gz"
 shutil.copy2(src, tarball)
 actual = hashlib.sha256(tarball.read_bytes()).hexdigest()
 # Wrong sidecar hex (flip first nibble) — fail-closed local verify.
 bad = ("0" if actual[0] != "0" else "1") + actual[1:]
-(root / "vincula-node-0.5.5.tar.gz.sha256").write_text(
-    f"{bad}  vincula-node-0.5.5.tar.gz\n", encoding="utf-8"
+(root / "vincula-node-0.6.0.tar.gz.sha256").write_text(
+    f"{bad}  vincula-node-0.6.0.tar.gz\n", encoding="utf-8"
 )
 (root / "payload-manifest.json").write_text(
     json.dumps(
         {
-            "controller_version": "0.4.2",
-            "node_payload_version": "0.5.5",
+            "controller_version": "0.6.0", "build_id": "0.6.0-dev.1",
+            "node_payload_version": "0.6.0",
             "sha256": actual,
             "supported_os": list(prov.DEFAULT_SUPPORTED_OS),
             "supported_arch": ["amd64", "arm64"],
@@ -14014,18 +14014,18 @@ prov.run_provision = (
     )
 )(prov.run_provision)
 
-src = Path(project) / "dist" / "vincula-node-0.5.5.tar.gz"
+src = Path(project) / "dist" / "vincula-node-0.6.0.tar.gz"
 root = Path(tmp) / "b3-arch"
 root.mkdir(parents=True, exist_ok=True)
-tarball = root / "vincula-node-0.5.5.tar.gz"
+tarball = root / "vincula-node-0.6.0.tar.gz"
 shutil.copy2(src, tarball)
 actual = hashlib.sha256(tarball.read_bytes()).hexdigest()
-(root / "vincula-node-0.5.5.tar.gz.sha256").write_text(
-    f"{actual}  vincula-node-0.5.5.tar.gz\n", encoding="utf-8"
+(root / "vincula-node-0.6.0.tar.gz.sha256").write_text(
+    f"{actual}  vincula-node-0.6.0.tar.gz\n", encoding="utf-8"
 )
 mani = {
-    "controller_version": "0.4.2",
-    "node_payload_version": "0.5.5",
+    "controller_version": "0.6.0", "build_id": "0.6.0-dev.1",
+    "node_payload_version": "0.6.0",
     "sha256": actual,
     "supported_os": list(prov.DEFAULT_SUPPORTED_OS),
     "supported_arch": ["riscv64"],
@@ -14070,8 +14070,8 @@ import zipfile
 archive = sys.argv[1]
 names = zipfile.ZipFile(archive).namelist()
 patterns = (
-    r"payload/vincula-node-0\.5\.5\.tar\.gz$",
-    r"payload/vincula-node-0\.5\.5\.tar\.gz\.sha256$",
+    r"payload/vincula-node-0\.6\.0\.tar\.gz$",
+    r"payload/vincula-node-0\.6\.0\.tar\.gz\.sha256$",
     r"payload/payload-manifest\.json$",
 )
 for pat in patterns:
@@ -14085,8 +14085,8 @@ assert_success "B3 build-controller installs payload triple to dist for source p
   bash -c '
 set -euo pipefail
 cd "'"$PROJECT_DIR"'"
-test -f dist/vincula-node-0.5.5.tar.gz
-test -f dist/vincula-node-0.5.5.tar.gz.sha256
+test -f dist/vincula-node-0.6.0.tar.gz
+test -f dist/vincula-node-0.6.0.tar.gz.sha256
 test -f dist/payload-manifest.json
 python3 - "'"$PROJECT_DIR"'/lib/vincula-fleet.py" <<'"'"'PY'"'"'
 import importlib.util
@@ -14116,14 +14116,14 @@ for key in ("tarball", "sha256_sidecar", "manifest_path"):
     assert p.is_file(), f"missing {key}: {p}"
     assert "dist" in p.parts, f"{key} not under dist: {p}"
 loaded = prov.verify_local_payload(resolved)
-assert loaded["node_payload_version"] == "0.5.5"
+assert loaded["node_payload_version"] == "0.6.0"
 print("ok resolve from dist flat")
 PY
 '
 
 # --- 0.4.3 B4 provision install path (SCP→verify→install→commit→sync --full) ---
 B4_HK="$(fingerprint_of "$LAX_HOSTKEY_PUB")"
-B4_PAYLOAD_SRC="${PROJECT_DIR}/dist/vincula-node-0.5.5.tar.gz"
+B4_PAYLOAD_SRC="${PROJECT_DIR}/dist/vincula-node-0.6.0.tar.gz"
 if [[ ! -f "$B4_PAYLOAD_SRC" ]]; then
   assert_success "B4 build node release for provision tests" \
     bash "${PROJECT_DIR}/scripts/build-release.sh"
@@ -14132,21 +14132,21 @@ fi
 b4_stage_payload() {
   local root=$1
   mkdir -p "$root"
-  cp -f "$B4_PAYLOAD_SRC" "$root/vincula-node-0.5.5.tar.gz"
+  cp -f "$B4_PAYLOAD_SRC" "$root/vincula-node-0.6.0.tar.gz"
   python3 - "$root" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-tar = root / "vincula-node-0.5.5.tar.gz"
+tar = root / "vincula-node-0.6.0.tar.gz"
 digest = hashlib.sha256(tar.read_bytes()).hexdigest()
-(root / "vincula-node-0.5.5.tar.gz.sha256").write_text(
-    f"{digest}  vincula-node-0.5.5.tar.gz\n", encoding="utf-8"
+(root / "vincula-node-0.6.0.tar.gz.sha256").write_text(
+    f"{digest}  vincula-node-0.6.0.tar.gz\n", encoding="utf-8"
 )
 (root / "payload-manifest.json").write_text(
     json.dumps(
         {
-            "controller_version": "0.4.2",
-            "node_payload_version": "0.5.5",
+            "controller_version": "0.6.0", "build_id": "0.6.0-dev.1",
+            "node_payload_version": "0.6.0",
             "sha256": digest,
             "supported_os": [
                 "debian12",
@@ -14175,7 +14175,7 @@ assert_success "B4 remote digest mismatch refuses installer" \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/b4-digest-state" \
     VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/b4-digest.argv" \
     VCL_FLEET_HOME="${TEST_TMP}/b4-digest-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-digest-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-digest-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, io, os, subprocess, sys
 from pathlib import Path
@@ -14227,7 +14227,7 @@ assert_success "B4 provision success registers node" \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/b4-ok-state" \
     VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/b4-ok.argv" \
     VCL_FLEET_HOME="${TEST_TMP}/b4-ok-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-ok-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-ok-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, os, subprocess, sys
 from pathlib import Path
@@ -14281,7 +14281,7 @@ assert_success "B4 REMOTE_READY_LOCAL_UNCOMMITTED on registry commit fail" \
     VCL_FAKE_PROVISION=1 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/b4-commit-state" \
     VCL_FLEET_HOME="${TEST_TMP}/b4-commit-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-commit-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-commit-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, os, subprocess, sys
 from pathlib import Path
@@ -14327,7 +14327,7 @@ assert_success "B4 success path calls sync --full once" \
     VCL_FAKE_PROVISION=1 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/b4-sync-state" \
     VCL_FLEET_HOME="${TEST_TMP}/b4-sync-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-sync-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-sync-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, subprocess, sys
 
@@ -14379,7 +14379,7 @@ assert_success "P1-2 sudo install invokes sudo -n env VCL_SERVER bash vincula.sh
     VCL_FAKE_STATE_DIR="${TEST_TMP}/b4-sudo-state" \
     VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/b4-sudo.argv" \
     VCL_FLEET_HOME="${TEST_TMP}/b4-sudo-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-sudo-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-sudo-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, json, os, subprocess, sys
 from pathlib import Path
@@ -14423,6 +14423,7 @@ for line in log.splitlines():
     if argv and argv[0] == "sudo" and any("vincula.sh" in str(a) for a in argv):
         assert argv[:3] == ["sudo", "-n", "env"], argv
         assert "VCL_SERVER=203.0.113.10" in argv, argv
+        assert "VCL_REALITY_HOST=www.apple.com" in argv, argv
         assert "bash" in argv, argv
         found = True
         break
@@ -14438,7 +14439,7 @@ assert_success "P1-3 duplicate name blocked before remote install" \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/b4-dupname-state" \
     VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/b4-dupname.argv" \
     VCL_FLEET_HOME="${TEST_TMP}/b4-dupname-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-dupname-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-dupname-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, io, os, subprocess, sys
 from pathlib import Path
@@ -14495,7 +14496,7 @@ assert_success "P1-3 SystemExit on commit returns REMOTE_READY_LOCAL_UNCOMMITTED
     VCL_FAKE_PROVISION=1 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/b4-sysexit-state" \
     VCL_FLEET_HOME="${TEST_TMP}/b4-sysexit-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-sysexit-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-sysexit-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, subprocess, sys
 
@@ -14538,7 +14539,7 @@ assert_success "P1-4 provision PARTIAL when initial sync fails" \
     VCL_FAKE_PROVISION=1 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/b4-partial-state" \
     VCL_FLEET_HOME="${TEST_TMP}/b4-partial-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-partial-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/b4-partial-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, subprocess, sys
 
@@ -14632,7 +14633,7 @@ assert_success "P2-5 provision happy path cleans random staging dir" \
     VCL_FAKE_PROVISION=1 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/p2-5-ok-state" \
     VCL_FLEET_HOME="${TEST_TMP}/p2-5-ok-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/p2-5-ok-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/p2-5-ok-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, json, os, subprocess, sys
 from pathlib import Path
@@ -14693,7 +14694,7 @@ assert_success "P2-5 digest failure cleans random staging dir" \
     VCL_FAKE_REMOTE_DIGEST_FAIL=1 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/p2-5-digest-state" \
     VCL_FLEET_HOME="${TEST_TMP}/p2-5-digest-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/p2-5-digest-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/p2-5-digest-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, io, json, os, subprocess, sys
 from pathlib import Path
@@ -14754,7 +14755,7 @@ assert_success "P2-5 verify failure cleans random staging dir" \
     VCL_FAKE_PROVISION_VERIFY_FAIL=1 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/p2-5-verify-state" \
     VCL_FLEET_HOME="${TEST_TMP}/p2-5-verify-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/p2-5-verify-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/p2-5-verify-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$B4_HK" <<'PY'
 import importlib.util, io, json, os, subprocess, sys
 from pathlib import Path
@@ -14807,433 +14808,33 @@ assert "remote vcl verify failed" in buf.getvalue()
 assert_no_staging_strays()
 PY
 
-# --- 0.4.5 legacy seed E2E (root/sudo harden + dual-user + clean-host) ---
-SEED_HK="$(fingerprint_of "$LAX_HOSTKEY_PUB")"
-SEED_PAYLOAD_SRC="${PROJECT_DIR}/dist/vincula-node-0.5.5.tar.gz"
-if [[ ! -f "$SEED_PAYLOAD_SRC" ]]; then
-  assert_success "0.4.5 seed E2E build node release" \
-    bash "${PROJECT_DIR}/scripts/build-release.sh"
-fi
-seed_stage_payload() {
-  local root=$1
-  mkdir -p "$root"
-  cp -f "$SEED_PAYLOAD_SRC" "$root/vincula-node-0.5.5.tar.gz"
-  python3 - "$root" <<'PY'
-import hashlib, json, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-tar = root / "vincula-node-0.5.5.tar.gz"
-digest = hashlib.sha256(tar.read_bytes()).hexdigest()
-(root / "vincula-node-0.5.5.tar.gz.sha256").write_text(
-    f"{digest}  vincula-node-0.5.5.tar.gz\n", encoding="utf-8"
-)
-(root / "payload-manifest.json").write_text(
-    json.dumps(
-        {
-            "controller_version": "0.4.5",
-            "node_payload_version": "0.5.5",
-            "sha256": digest,
-            "supported_os": [
-                "debian12",
-                "debian13",
-                "ubuntu22.04",
-                "ubuntu24.04",
-                "ubuntu26.04",
-            ],
-            "supported_arch": ["amd64", "arm64"],
-        },
-        indent=2,
-    )
-    + "\n",
-    encoding="utf-8",
-)
-PY
-}
+# Legacy inputs are no longer eligible for an install. Refuse before reading
+# the key/URI, staging, or even contacting the host.
+printf test > "$TEST_TMP/legacy-identity"
+for uid in 0 1000; do
+  seed_log="$TEST_TMP/legacy-refused-$uid.argv"
+  : >"$seed_log"
+  assert_failure "0.6.0 refuse legacy credentials before SSH (uid $uid)" \
+    env VCL_FAKE_UID="$uid" VCL_FAKE_SSH_ARGV_LOG="$seed_log" \
+    python3 "$PROJECT_DIR/lib/vincula-fleet.py" node provision lax --host 203.0.113.10 \
+      --identity-file "$TEST_TMP/legacy-identity" --legacy-vless-uri-file "$TEST_TMP/no-uri" \
+      --legacy-reality-private-key-file "$TEST_TMP/no-private-key" \
+      --legacy-user-tag alice 2>"$seed_log.err"
+  assert_success "explicit legacy rejection" grep -q 'UNSUPPORTED: legacy seed' "$seed_log.err"
+  assert_failure "legacy rejection does not run SSH" test -s "$seed_log"
+done
+assert_success "installer refuses first-generation credentials" \
+  grep -Fq 'UNSUPPORTED: legacy seed' "$PROJECT_DIR/vincula.sh"
 
-# Prepare local secret files once (0600) for seed E2E
-SEED_SECRETS="${TEST_TMP}/seed-e2e-secrets"
-mkdir -p "$SEED_SECRETS"
-python3 - "$SEED_SECRETS" "${PROJECT_DIR}/lib/legacy_seed.py" <<'PY'
-import importlib.util, os, sys
-from pathlib import Path
-tmp, legacy_path = Path(sys.argv[1]), sys.argv[2]
-spec = importlib.util.spec_from_file_location("legacy_seed", legacy_path)
-ls = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ls)
-priv = "SMXODnHSZ3UNCPUmHo9dwS5U_hskgxLnEtE4-gEsYWg"
-pbk = ls.derive_reality_public_key(priv)
-uuid_ok = "11111111-1111-4111-8111-111111111111"
-server = "203.0.113.50"
-uri = (
-    f"vless://{uuid_ok}@{server}:443"
-    f"?encryption=none&flow=xtls-rprx-vision&security=reality"
-    f"&sni=www.cloudflare.com&fp=chrome&pbk={pbk}&sid=abcd&type=tcp\n"
-)
-(tmp / "good.uri").write_text(uri, encoding="utf-8")
-(tmp / "good.key").write_text(priv + "\n", encoding="utf-8")
-os.chmod(tmp / "good.uri", 0o600)
-os.chmod(tmp / "good.key", 0o600)
-PY
-
-seed_stage_payload "${TEST_TMP}/seed-root-payload"
-mkdir -p "${TEST_TMP}/seed-root-state" "${TEST_TMP}/seed-root-home"
-: >"${TEST_TMP}/seed-root.argv"
-assert_success "0.4.5 seed E2E root harden + dual-user" \
-  env \
-    VCL_FAKE_PROVISION=1 \
-    VCL_FAKE_UID=0 \
-    VCL_FAKE_STATE_DIR="${TEST_TMP}/seed-root-state" \
-    VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/seed-root.argv" \
-    VCL_FLEET_HOME="${TEST_TMP}/seed-root-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/seed-root-payload/vincula-node-0.5.5.tar.gz" \
-  python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$SEED_HK" \
-    "$SEED_SECRETS/good.uri" "$SEED_SECRETS/good.key" <<'PY'
-import importlib.util, json, os, subprocess, sys
-from pathlib import Path
-
-fleet_path, host_key, uri_file, key_file = sys.argv[1:5]
-subprocess.check_call([sys.executable, fleet_path, "init"], stdout=subprocess.DEVNULL)
-spec = importlib.util.spec_from_file_location("vincula_fleet", fleet_path)
-fleet = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fleet)
-fleet.run_sync_full_payload = lambda args: (
-    0, {"operation": "sync_full", "state": "SUCCESS", "nodes": []}
-)
-prov = fleet.load_provision_module()
-prov.run_provision = (
-    lambda _f: lambda *a, **kw: _f(
-        *a,
-        **{
-            **kw,
-            "identity_file": kw.get("identity_file")
-            or __import__("os").environ["SSH_THREE_KEY"],
-        },
-    )
-)(prov.run_provision)
-doc = prov.run_provision(
-    name="lax",
-    ssh_host="203.0.113.10",
-    host_key=host_key,
-    skip_preflight=True,
-    vcl_server="203.0.113.50",
-    legacy_uri_file=uri_file,
-    legacy_private_key_file=key_file,
-    legacy_user_tag="legacy-user",
-)
-assert doc.get("ok") is True, doc
-assert doc.get("legacy_seed") is True, doc
-log = Path(os.environ["VCL_FAKE_SSH_ARGV_LOG"]).read_text(encoding="utf-8")
-chown_lines = [ln for ln in log.splitlines() if "chown" in ln]
-assert chown_lines, log
-assert all('"sudo"' not in ln for ln in chown_lines), chown_lines
-assert any("chmod" in ln for ln in chown_lines), chown_lines
-assert "--legacy-vless-uri-file" in log, log
-assert "vless://" not in log, log
-state = Path(os.environ["VCL_FAKE_STATE_DIR"]) / "lax"
-users = json.loads((state / "users.json").read_text(encoding="utf-8"))
-tags = {u["tag"] for u in users["users"]}
-assert tags == {"owner", "legacy-user"}, tags
-uuids = {
-    c["uuid"]
-    for u in users["users"]
-    for c in u.get("credentials") or []
-}
-assert len(uuids) == 2, uuids
-cfg = json.loads((state / "config.json").read_text(encoding="utf-8"))
-cfg_uuids = {u["uuid"] for u in cfg["inbounds"][0]["users"]}
-assert cfg_uuids == uuids, (cfg_uuids, uuids)
-owner_u = next(u for u in users["users"] if u["tag"] == "owner")
-legacy_u = next(u for u in users["users"] if u["tag"] == "legacy-user")
-assert owner_u["credentials"][0]["uuid"] != legacy_u["credentials"][0]["uuid"]
-active = state / "provision_staging.json"
-if active.is_file():
-    assert not json.loads(active.read_text(encoding="utf-8"))
-remote_tmp = state / "remote_tmp"
-if remote_tmp.is_dir():
-    assert not list(remote_tmp.glob("vincula-provision.*"))
-reg = fleet.load_registry()
-assert "lax" in [x.get("name") for x in (reg.get("nodes") or [])]
-PY
-
-seed_stage_payload "${TEST_TMP}/seed-sudo-payload"
-mkdir -p "${TEST_TMP}/seed-sudo-state" "${TEST_TMP}/seed-sudo-home"
-: >"${TEST_TMP}/seed-sudo.argv"
-assert_success "0.4.5 seed E2E sudo harden chown/chmod" \
-  env \
-    VCL_FAKE_PROVISION=1 \
-    VCL_FAKE_UID=1000 \
-    VCL_FAKE_STATE_DIR="${TEST_TMP}/seed-sudo-state" \
-    VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/seed-sudo.argv" \
-    VCL_FLEET_HOME="${TEST_TMP}/seed-sudo-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/seed-sudo-payload/vincula-node-0.5.5.tar.gz" \
-  python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$SEED_HK" \
-    "$SEED_SECRETS/good.uri" "$SEED_SECRETS/good.key" <<'PY'
-import importlib.util, os, subprocess, sys
-from pathlib import Path
-
-fleet_path, host_key, uri_file, key_file = sys.argv[1:5]
-subprocess.check_call([sys.executable, fleet_path, "init"], stdout=subprocess.DEVNULL)
-spec = importlib.util.spec_from_file_location("vincula_fleet", fleet_path)
-fleet = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fleet)
-fleet.run_sync_full_payload = lambda args: (
-    0, {"operation": "sync_full", "state": "SUCCESS", "nodes": []}
-)
-prov = fleet.load_provision_module()
-prov.run_provision = (
-    lambda _f: lambda *a, **kw: _f(
-        *a,
-        **{
-            **kw,
-            "identity_file": kw.get("identity_file")
-            or __import__("os").environ["SSH_THREE_KEY"],
-        },
-    )
-)(prov.run_provision)
-doc = prov.run_provision(
-    name="lax",
-    ssh_host="203.0.113.10",
-    ssh_user="deploy",
-    host_key=host_key,
-    skip_preflight=True,
-    vcl_server="203.0.113.50",
-    legacy_uri_file=uri_file,
-    legacy_private_key_file=key_file,
-    legacy_user_tag="legacy-user",
-)
-assert doc.get("ok") is True, doc
-log = Path(os.environ["VCL_FAKE_SSH_ARGV_LOG"]).read_text(encoding="utf-8")
-chown_lines = [ln for ln in log.splitlines() if "chown" in ln]
-assert chown_lines, log
-assert all('"sudo"' in ln and '"-n"' in ln for ln in chown_lines), chown_lines
-assert any("chmod" in ln for ln in chown_lines), chown_lines
-assert "vless://" not in log, log
-PY
-
-seed_stage_payload "${TEST_TMP}/seed-chown-fail-payload"
-mkdir -p "${TEST_TMP}/seed-chown-fail-state" "${TEST_TMP}/seed-chown-fail-home"
-: >"${TEST_TMP}/seed-chown-fail.argv"
-assert_success "0.4.5 seed E2E chown fail is zero-install" \
-  env \
-    VCL_FAKE_PROVISION=1 \
-    VCL_FAKE_UID=1000 \
-    VCL_FAKE_CHOWN_FAIL=1 \
-    VCL_FAKE_STATE_DIR="${TEST_TMP}/seed-chown-fail-state" \
-    VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/seed-chown-fail.argv" \
-    VCL_FLEET_HOME="${TEST_TMP}/seed-chown-fail-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/seed-chown-fail-payload/vincula-node-0.5.5.tar.gz" \
-  python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$SEED_HK" \
-    "$SEED_SECRETS/good.uri" "$SEED_SECRETS/good.key" <<'PY'
-import importlib.util, io, json, os, subprocess, sys
-from pathlib import Path
-
-fleet_path, host_key, uri_file, key_file = sys.argv[1:5]
-subprocess.check_call([sys.executable, fleet_path, "init"], stdout=subprocess.DEVNULL)
-spec = importlib.util.spec_from_file_location("vincula_fleet", fleet_path)
-fleet = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fleet)
-prov = fleet.load_provision_module()
-prov.run_provision = (
-    lambda _f: lambda *a, **kw: _f(
-        *a,
-        **{
-            **kw,
-            "identity_file": kw.get("identity_file")
-            or __import__("os").environ["SSH_THREE_KEY"],
-        },
-    )
-)(prov.run_provision)
-buf = io.StringIO()
-old = sys.stderr
-sys.stderr = buf
-raised = False
-try:
-    prov.run_provision(
-        name="lax",
-        ssh_host="203.0.113.10",
-        ssh_user="deploy",
-        host_key=host_key,
-        skip_preflight=True,
-        vcl_server="203.0.113.50",
-        legacy_uri_file=uri_file,
-        legacy_private_key_file=key_file,
-        legacy_user_tag="legacy-user",
-    )
-except SystemExit:
-    raised = True
-finally:
-    sys.stderr = old
-assert raised, "expected die on chown fail"
-err = buf.getvalue()
-assert "legacy seed remote secret harden failed" in err, err
-assert "vless://" not in err
-assert "SMXODnHSZ3UNCPUmHo9dwS5U_hskgxLnEtE4-gEsYWg" not in err
-state = Path(os.environ["VCL_FAKE_STATE_DIR"]) / "lax"
-assert not (state / "VERSION").is_file(), "install must not run after harden fail"
-assert not (state / "users.json").is_file()
-reg = fleet.load_registry()
-assert not any(x.get("name") == "lax" for x in (reg.get("nodes") or []))
-active = state / "provision_staging.json"
-if active.is_file():
-    assert not json.loads(active.read_text(encoding="utf-8"))
-remote_tmp = state / "remote_tmp"
-if remote_tmp.is_dir():
-    assert not list(remote_tmp.glob("vincula-provision.*")), list(remote_tmp.iterdir())
-PY
-
-seed_stage_payload "${TEST_TMP}/seed-chmod-fail-payload"
-mkdir -p "${TEST_TMP}/seed-chmod-fail-state" "${TEST_TMP}/seed-chmod-fail-home"
-assert_success "0.4.5 seed E2E chmod fail is zero-install" \
-  env \
-    VCL_FAKE_PROVISION=1 \
-    VCL_FAKE_UID=0 \
-    VCL_FAKE_CHMOD_FAIL=1 \
-    VCL_FAKE_STATE_DIR="${TEST_TMP}/seed-chmod-fail-state" \
-    VCL_FLEET_HOME="${TEST_TMP}/seed-chmod-fail-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/seed-chmod-fail-payload/vincula-node-0.5.5.tar.gz" \
-  python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$SEED_HK" \
-    "$SEED_SECRETS/good.uri" "$SEED_SECRETS/good.key" <<'PY'
-import importlib.util, io, os, subprocess, sys
-from pathlib import Path
-
-fleet_path, host_key, uri_file, key_file = sys.argv[1:5]
-subprocess.check_call([sys.executable, fleet_path, "init"], stdout=subprocess.DEVNULL)
-spec = importlib.util.spec_from_file_location("vincula_fleet", fleet_path)
-fleet = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fleet)
-prov = fleet.load_provision_module()
-prov.run_provision = (
-    lambda _f: lambda *a, **kw: _f(
-        *a,
-        **{
-            **kw,
-            "identity_file": kw.get("identity_file")
-            or __import__("os").environ["SSH_THREE_KEY"],
-        },
-    )
-)(prov.run_provision)
-buf = io.StringIO()
-old = sys.stderr
-sys.stderr = buf
-raised = False
-try:
-    prov.run_provision(
-        name="lax",
-        ssh_host="203.0.113.10",
-        host_key=host_key,
-        skip_preflight=True,
-        vcl_server="203.0.113.50",
-        legacy_uri_file=uri_file,
-        legacy_private_key_file=key_file,
-        legacy_user_tag="legacy-user",
-    )
-except SystemExit:
-    raised = True
-finally:
-    sys.stderr = old
-assert raised, "expected die on chmod fail"
-assert "legacy seed remote secret harden failed" in buf.getvalue()
-assert not (Path(os.environ["VCL_FAKE_STATE_DIR"]) / "lax" / "VERSION").is_file()
-assert not any(
-    x.get("name") == "lax" for x in (fleet.load_registry().get("nodes") or [])
-)
-PY
-
-seed_stage_payload "${TEST_TMP}/seed-existing-payload"
-mkdir -p "${TEST_TMP}/seed-existing-state/lax" "${TEST_TMP}/seed-existing-home"
-echo "0.3.1" >"${TEST_TMP}/seed-existing-state/lax/VERSION"
-: >"${TEST_TMP}/seed-existing.argv"
-assert_success "0.4.5 seed E2E refuse existing VERSION clean host" \
-  env \
-    VCL_FAKE_PROVISION=1 \
-    VCL_FAKE_STATE_DIR="${TEST_TMP}/seed-existing-state" \
-    VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/seed-existing.argv" \
-    VCL_FLEET_HOME="${TEST_TMP}/seed-existing-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/seed-existing-payload/vincula-node-0.5.5.tar.gz" \
-  python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$SEED_HK" \
-    "$SEED_SECRETS/good.uri" "$SEED_SECRETS/good.key" <<'PY'
-import importlib.util, io, os, subprocess, sys
-from pathlib import Path
-
-fleet_path, host_key, uri_file, key_file = sys.argv[1:5]
-subprocess.check_call([sys.executable, fleet_path, "init"], stdout=subprocess.DEVNULL)
-spec = importlib.util.spec_from_file_location("vincula_fleet", fleet_path)
-fleet = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fleet)
-prov = fleet.load_provision_module()
-prov.run_provision = (
-    lambda _f: lambda *a, **kw: _f(
-        *a,
-        **{
-            **kw,
-            "identity_file": kw.get("identity_file")
-            or __import__("os").environ["SSH_THREE_KEY"],
-        },
-    )
-)(prov.run_provision)
-buf_err, buf_out = io.StringIO(), io.StringIO()
-old_e, old_o = sys.stderr, sys.stdout
-sys.stderr, sys.stdout = buf_err, buf_out
-raised = False
-try:
-    prov.run_provision(
-        name="lax",
-        ssh_host="203.0.113.10",
-        host_key=host_key,
-        skip_preflight=True,
-        vcl_server="203.0.113.50",
-        legacy_uri_file=uri_file,
-        legacy_private_key_file=key_file,
-        legacy_user_tag="legacy-user",
-    )
-except SystemExit:
-    raised = True
-finally:
-    sys.stderr, sys.stdout = old_e, old_o
-assert raised, "expected die when VERSION already present"
-combined = buf_err.getvalue() + buf_out.getvalue()
-assert "clean host" in combined.lower() or "Legacy seed requires a clean host" in combined, combined
-assert "vless://" not in combined
-assert "11111111-1111-4111-8111-111111111111" not in combined
-assert not any(
-    x.get("name") == "lax" for x in (fleet.load_registry().get("nodes") or [])
-)
-PY
-
-# Installer source guard + 0.3.x→0.5.5 migrate pin (identity preserve)
-assert_success "0.5.5 vincula.sh refuses seed when VERSION exists" \
-  grep -Fq 'Legacy seed requires a clean host.' "${PROJECT_DIR}/vincula.sh"
-assert_success "0.5.5 is_supported_upgrade_from 0.3.1" \
-  bash -c '
-    set -euo pipefail
-    # shellcheck disable=SC1091
-    source "'"${PROJECT_DIR}"'/vincula.sh"
-    [[ "$VINCULA_VERSION" == "0.5.5" ]]
-    is_supported_upgrade_from 0.3.1
-  '
-assert_success "0.5.5 is_supported_upgrade_from 0.3.2" \
-  bash -c '
-    set -euo pipefail
-    # shellcheck disable=SC1091
-    source "'"${PROJECT_DIR}"'/vincula.sh"
-    is_supported_upgrade_from 0.3.2
-  '
-assert_success "0.5.5 migrate preserves UUID/Reality guards present" \
-  bash -c '
-    grep -Fq "Migration attempted to change the UUID" "'"${PROJECT_DIR}"'/vincula.sh" &&
-    grep -Fq "Migration attempted to change the REALITY private key" "'"${PROJECT_DIR}"'/vincula.sh" &&
-    grep -Fq "Migration attempted to change the REALITY public key" "'"${PROJECT_DIR}"'/vincula.sh"
-  '
-
-# --- 0.5.5 Controller observation + upgrade (G1) ---
-assert_success "0.5.5 build-controller packs observation modules" \
+# --- 0.6.0 Controller observation + upgrade (G1) ---
+assert_success "0.6.0 build-controller packs observation modules" \
   grep -q 'lib/observation/capabilities.py' "${PROJECT_DIR}/scripts/build-controller.sh"
-assert_success "0.5.5 build-controller packs node_upgrade" \
+assert_success "0.6.0 build-controller packs node_upgrade" \
   grep -q 'lib/node_upgrade.py' "${PROJECT_DIR}/scripts/build-controller.sh"
-assert_success "0.5.5 build-controller packs ssh_transport" \
+assert_success "0.6.0 build-controller packs ssh_transport" \
   grep -q 'lib/ssh_transport.py' "${PROJECT_DIR}/scripts/build-controller.sh"
 
-assert_success "0.5.5 schema_validate fixtures" python3 - \
+assert_success "0.6.0 schema_validate fixtures" python3 - \
   "${PROJECT_DIR}/lib/observation/schema_validate.py" \
   "${PROJECT_DIR}/tests/fixtures/schemas/capabilities/v1-valid.json" \
   "${PROJECT_DIR}/tests/fixtures/schemas/telemetry/v1-valid.json" <<'PY'
@@ -15286,7 +14887,7 @@ assert any("load1" in e for e in sv.validate_telemetry_v1(
 ))
 PY
 
-assert_success "0.5.5 parse_stdout_json rejects Infinity/NaN" python3 - \
+assert_success "0.6.0 parse_stdout_json rejects Infinity/NaN" python3 - \
   "${PROJECT_DIR}/lib/ssh_transport.py" <<'PY'
 import importlib.util, json, sys
 from pathlib import Path
@@ -15303,7 +14904,7 @@ st3, pl3, _ = tr.parse_stdout_json(json.dumps(body))
 assert st3 == "OK" and isinstance(pl3, dict)
 PY
 
-assert_success "0.5.5 observe/admin credential routing" python3 - \
+assert_success "0.6.0 observe/admin credential routing" python3 - \
   "${PROJECT_DIR}/lib/vincula-fleet.py" \
   "${TEST_TMP}/obs-route-home" \
   "${TEST_TMP}/obs-route-admin.key" \
@@ -15370,6 +14971,7 @@ detail = "ERROR: Unknown command: capabilities. Run 'vcl help'."
 assert mod.is_unsupported_remote(detail, returncode=1)
 PY
 
+export VCL_FAKE_NODE_VERSION=0.3.1
 obs_cap_json=$(fleet capabilities lax --json)
 assert_success "obs050 capabilities UNSUPPORTED on 0.3.x lax" python3 - "$obs_cap_json" <<'PY'
 import json, sys
@@ -15394,12 +14996,12 @@ for raw in sys.argv[1:]:
     doc = json.loads(raw)
     assert doc['state'] == 'UNSUPPORTED', doc
     assert doc['reason'] == 'NODE_VERSION_UNSUPPORTED', doc
-    assert doc['support']['minimum_node_version'] == '0.5.5', doc
+    assert doc['support']['minimum_node_version'] == '0.6.0', doc
     assert doc['support']['node_version'] == '0.5.0', doc
 PY
-export VCL_FAKE_NODE_VERSION=0.5.5
+export VCL_FAKE_NODE_VERSION=0.6.0
 obs_cap_ok=$(fleet capabilities lax --json)
-assert_success "obs050 capabilities OK when fake node 0.5.5" python3 - "$obs_cap_ok" <<'PY'
+assert_success "obs050 capabilities OK when fake node 0.6.0" python3 - "$obs_cap_ok" <<'PY'
 import json, sys
 doc = json.loads(sys.argv[1])
 assert doc.get("state") == "OK", doc
@@ -15407,7 +15009,7 @@ assert "telemetry/v1" in (doc.get("capabilities") or []), doc
 PY
 
 obs_tel_ok=$(fleet telemetry lax --json)
-assert_success "obs050 telemetry OK when fake node 0.5.5" python3 - "$obs_tel_ok" <<'PY'
+assert_success "obs050 telemetry OK when fake node 0.6.0" python3 - "$obs_tel_ok" <<'PY'
 import json, sys
 doc = json.loads(sys.argv[1])
 assert doc.get("state") == "OK", doc
@@ -15463,26 +15065,26 @@ root = Path(sys.argv[2])
 root.mkdir(parents=True, exist_ok=True)
 (root / "identity.json").write_text(json.dumps(doc))
 PY
-obs_051_plan_json=$(fleet node upgrade plan lax --json)
-assert_success "0.5.1 to 0.5.5 upgrade plan uses observe and permits supported source" python3 - "$obs_051_plan_json" <<'PY'
+obs_051_plan_json=$(fleet node upgrade plan lax --json) || test "$?" = 1
+assert_success "0.5.1 to 0.6.0 upgrade plan refuses first-generation source" python3 - "$obs_051_plan_json" <<'PY'
 import json, sys
 doc = json.loads(sys.argv[1])
-assert doc.get("state") == "PLANNED", doc
-assert doc.get("allowlist_ok") is True, doc
+assert doc.get("state") == "REFUSED", doc
+assert doc.get("allowlist_ok") is False, doc
 assert doc.get("current_version") == "0.5.1", doc
-assert doc.get("target_version") == "0.5.5", doc
+assert doc.get("target_version") == "0.6.0", doc
 assert doc.get("credential_class") == "observe", doc
 PY
 unset VCL_FAKE_NODE_VERSION VCL_FAKE_STATE_DIR
 
-obs_plan_json=$(fleet node upgrade plan lax --json)
-assert_success "obs050 upgrade plan allowlist 0.3.1" python3 - "$obs_plan_json" <<'PY'
+obs_plan_json=$(VCL_FAKE_NODE_VERSION=0.3.1 fleet node upgrade plan lax --json) || test "$?" = 1
+assert_success "obs050 upgrade plan refuses 0.3.1" python3 - "$obs_plan_json" <<'PY'
 import json, sys
 doc = json.loads(sys.argv[1])
-assert doc.get("state") == "PLANNED", doc
-assert doc.get("allowlist_ok") is True, doc
+assert doc.get("state") == "REFUSED", doc
+assert doc.get("allowlist_ok") is False, doc
 assert doc.get("current_version") == "0.3.1", doc
-assert doc.get("target_version") == "0.5.5", doc
+assert doc.get("target_version") == "0.6.0", doc
 assert doc.get("credential_class") == "observe", doc
 PY
 
@@ -15517,7 +15119,7 @@ for node in data.get("nodes") or []:
         node.pop("identity_file", None)
 p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
-export VCL_FAKE_NODE_VERSION=0.5.5
+export VCL_FAKE_NODE_VERSION=0.6.0
 export VCL_FAKE_OBSERVE_AUTH_FAIL=1
 export VCL_FAKE_OBSERVE_KEY_PATH="$OBS_AUTH_OBSERVE"
 obs_auth_rc=0
@@ -15564,7 +15166,7 @@ node = {
 identity = {
     "node_id": node["node_id"],
     "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-    "vincula_version": "0.5.5",
+    "vincula_version": "0.6.0",
     "utc_now": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
 responses = {
@@ -16276,8 +15878,8 @@ cursor = conn.execute("SELECT last_export_seq FROM sync_cursor").fetchone()
 conn.close()
 assert rows == 8, rows
 assert int(cursor[0]) == 8, cursor
-# The snapshot seeded before the drift run is still the old 0.3.1 state.
-assert snap is not None and snap[0] == "0.3.1", snap
+# The snapshot seeded before drift is unchanged.
+assert snap is not None and snap[0] == "0.6.0", snap
 PY
 
 # (1c) the snapshot uses its actual collection time, not the run start.
@@ -16302,7 +15904,7 @@ def fake_ssh_json(target, cmd, **kwargs):
     if cmd[1] == "identity":
         order.append("identity")
         return "OK", {"node_id": node_id, "instance_id": iid,
-                      "vincula_version": "0.5.5"}, ""
+                      "vincula_version": "0.6.0"}, ""
     if cmd[1] == "status":
         order.append("status")
         return "OK", {"proxy": {"ok": True}, "accounting": {"ok": True}}, ""
@@ -16631,7 +16233,7 @@ spec.loader.exec_module(mod)
 caps_mod = mod.load_observation_capabilities_module()
 big = {
     "schema": "capabilities/v1",
-    "node_version": "0.5.5",
+    "node_version": "0.6.0",
     "capabilities": [f"widget{i:03d}/v1" for i in range(80)],
 }
 
@@ -16657,7 +16259,7 @@ spec.loader.exec_module(tr)
 
 valid_cap = {
     "schema": "capabilities/v1",
-    "node_version": "0.5.5",
+    "node_version": "0.6.0",
     "capabilities": ["telemetry/v1"],
 }
 padded = (" " * 1_000_000) + json.dumps(valid_cap)
@@ -16796,7 +16398,7 @@ PY
 unset VCL_FAKE_STATE_DIR
 
 # Telemetry AUTH_FAILED → exit 1 (same as capabilities)
-export VCL_FAKE_NODE_VERSION=0.5.5
+export VCL_FAKE_NODE_VERSION=0.6.0
 export VCL_FAKE_OBSERVE_AUTH_FAIL=1
 export VCL_FAKE_OBSERVE_KEY_PATH="$OBS_AUTH_OBSERVE"
 obs_tel_auth_rc=0
@@ -16811,7 +16413,7 @@ unset VCL_FAKE_OBSERVE_AUTH_FAIL VCL_FAKE_OBSERVE_KEY_PATH VCL_FAKE_NODE_VERSION
 export VCL_FLEET_HOME="$OBS050_HOME"
 
 # Upgrade: already-at-target → SKIPPED (admin plan path)
-assert_success "obs050 upgrade apply SKIPPED when already 0.5.5" python3 - \
+assert_success "obs050 upgrade apply SKIPPED when already 0.6.0" python3 - \
   "${PROJECT_DIR}/lib/vincula-fleet.py" <<'PY'
 import importlib.util, os
 from pathlib import Path
@@ -16830,7 +16432,7 @@ def fake_obs(node, remote_cmd, **kwargs):
         return (
             "OK",
             {
-                "vincula_version": "0.5.5",
+                "vincula_version": "0.6.0",
                 "node_id": node["node_id"],
                 "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
             },
@@ -16867,9 +16469,11 @@ spec = importlib.util.spec_from_file_location("fleet", fleet_path)
 fleet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fleet)
 upg = fleet.load_node_upgrade_module()
+# Only the isolated stub is allowed to exercise migration internals.
+upg.UPGRADE_ALLOWLIST = {"0.6.0-test": "0.6.0"}
 
 class FakeProv:
-    NODE_PAYLOAD_VERSION = "0.5.5"
+    NODE_PAYLOAD_VERSION = "0.6.0"
 
     def _resolve_privilege_mode(self, **kwargs):
         return "root"
@@ -16898,7 +16502,7 @@ def fake_obs(node, remote_cmd, **kwargs):
         return (
             "OK",
             {
-                "vincula_version": "0.3.1",
+                "vincula_version": "0.6.0-test",
                 "node_id": node["node_id"],
                 "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
             },
@@ -16946,15 +16550,17 @@ spec = importlib.util.spec_from_file_location("fleet", fleet_path)
 fleet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fleet)
 upg = fleet.load_node_upgrade_module()
+# Only the isolated stub is allowed to exercise migration internals.
+upg.UPGRADE_ALLOWLIST = {"0.6.0-test": "0.6.0"}
 
 class FakeProv:
-    NODE_PAYLOAD_VERSION = "0.5.5"
+    NODE_PAYLOAD_VERSION = "0.6.0"
 
     def _resolve_privilege_mode(self, **kwargs):
         return "root"
 
     def resolve_node_payload(self):
-        return {"tar": "/dev/null", "sha256": "x", "version": "0.5.5"}
+        return {"tar": "/dev/null", "sha256": "x", "version": "0.6.0"}
 
     def verify_local_payload(self, resolved):
         return {"sha256": "a" * 64}
@@ -16991,7 +16597,7 @@ def fake_obs(node, remote_cmd, **kwargs):
         return (
             "OK",
             {
-                "vincula_version": "0.3.1",
+                "vincula_version": "0.6.0-test",
                 "node_id": node["node_id"],
                 "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
             },
@@ -17047,15 +16653,17 @@ spec = importlib.util.spec_from_file_location("fleet", fleet_path)
 fleet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fleet)
 upg = fleet.load_node_upgrade_module()
+# Only the isolated stub is allowed to exercise migration internals.
+upg.UPGRADE_ALLOWLIST = {"0.6.0-test": "0.6.0"}
 
 class FakeProv:
-    NODE_PAYLOAD_VERSION = "0.5.5"
+    NODE_PAYLOAD_VERSION = "0.6.0"
 
     def _resolve_privilege_mode(self, **kwargs):
         return "root"
 
     def resolve_node_payload(self):
-        return {"tar": "/dev/null", "sha256": "x", "version": "0.5.5"}
+        return {"tar": "/dev/null", "sha256": "x", "version": "0.6.0"}
 
     def verify_local_payload(self, resolved):
         return {"sha256": "a" * 64}
@@ -17092,7 +16700,7 @@ def fake_obs(node, remote_cmd, **kwargs):
         return (
             "OK",
             {
-                "vincula_version": "0.3.1",
+                "vincula_version": "0.6.0-test",
                 "node_id": node["node_id"],
                 "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
             },
@@ -17117,7 +16725,7 @@ def fake_obs(node, remote_cmd, **kwargs):
                 "ok": True,
                 "mode": "in_place",
                 "schema_version": 1,
-                "restored_version": "0.3.1",
+                "restored_version": "0.6.0-test",
             },
             "",
         )
@@ -17158,15 +16766,17 @@ spec = importlib.util.spec_from_file_location("fleet", fleet_path)
 fleet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fleet)
 upg = fleet.load_node_upgrade_module()
+# Only the isolated stub is allowed to exercise migration internals.
+upg.UPGRADE_ALLOWLIST = {"0.6.0-test": "0.6.0"}
 
 class FakeProv:
-    NODE_PAYLOAD_VERSION = "0.5.5"
+    NODE_PAYLOAD_VERSION = "0.6.0"
 
     def _resolve_privilege_mode(self, **kwargs):
         return "root"
 
     def resolve_node_payload(self):
-        return {"tar": "/dev/null", "sha256": "x", "version": "0.5.5"}
+        return {"tar": "/dev/null", "sha256": "x", "version": "0.6.0"}
 
     def verify_local_payload(self, resolved):
         return {"sha256": "a" * 64}
@@ -17180,7 +16790,7 @@ class FakeProv:
     def _remote_stage_paths(self, stage):
         return {
             "tar": f"{stage}/payload.tar.gz",
-            "unpack": f"{stage}/vincula-node-0.5.5",
+            "unpack": f"{stage}/vincula-node-0.6.0",
         }
 
     def installer_remote_argv(self, path, **kwargs):
@@ -17208,7 +16818,7 @@ def fake_obs(node, remote_cmd, **kwargs):
             "checkpoint": {"path": "/var/backups/vincula/upgrade-checkpoint-x"}}, ""
     if cmd[:2] == ["vcl", "identity"]:
         ident_n["n"] += 1
-        ver = "0.3.1" if ident_n["n"] == 1 else "0.5.5"
+        ver = "0.6.0-test" if ident_n["n"] == 1 else "0.6.0"
         return (
             "OK",
             {
@@ -17226,7 +16836,7 @@ def fake_obs(node, remote_cmd, **kwargs):
         and cmd[1].endswith("/bin/vincula")
         and cmd[2:4] == ["upgrade", "checkpoint"]
     ):
-        assert cmd[1] == "/tmp/vcl-stage/vincula-node-0.5.5/bin/vincula", cmd
+        assert cmd[1] == "/tmp/vcl-stage/vincula-node-0.6.0/bin/vincula", cmd
         return "OK", {"ok": True, "path": "/var/backups/vincula/upgrade-checkpoint-x"}, ""
     if cmd[:3] == ["vcl", "upgrade", "checkpoint"]:
         raise AssertionError(f"must not call installed vcl upgrade checkpoint: {cmd}")
@@ -17237,7 +16847,7 @@ def fake_obs(node, remote_cmd, **kwargs):
             "OK",
             {
                 "schema": "capabilities/v1",
-                "node_version": "0.5.5",
+                "node_version": "0.6.0",
                 "capabilities": ["telemetry/v1"],
             },
             "",
@@ -17280,15 +16890,17 @@ spec = importlib.util.spec_from_file_location("fleet", fleet_path)
 fleet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fleet)
 upg = fleet.load_node_upgrade_module()
+# Only the isolated stub is allowed to exercise migration internals.
+upg.UPGRADE_ALLOWLIST = {"0.6.0-test": "0.6.0"}
 
 class FakeProv:
-    NODE_PAYLOAD_VERSION = "0.5.5"
+    NODE_PAYLOAD_VERSION = "0.6.0"
 
     def _resolve_privilege_mode(self, **kwargs):
         return "root"
 
     def resolve_node_payload(self):
-        return {"tar": "/dev/null", "sha256": "x", "version": "0.5.5"}
+        return {"tar": "/dev/null", "sha256": "x", "version": "0.6.0"}
 
     def verify_local_payload(self, resolved):
         return {"sha256": "a" * 64}
@@ -17329,7 +16941,7 @@ def fake_obs(node, remote_cmd, **kwargs):
             return (
                 "OK",
                 {
-                    "vincula_version": "0.3.1",
+                    "vincula_version": "0.6.0-test",
                     "node_id": node["node_id"],
                     "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
                 },
@@ -17338,7 +16950,7 @@ def fake_obs(node, remote_cmd, **kwargs):
         return (
             "OK",
             {
-                "vincula_version": "0.5.5",
+                "vincula_version": "0.6.0",
                 "node_id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
                 "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
             },
@@ -17363,7 +16975,7 @@ def fake_obs(node, remote_cmd, **kwargs):
             "OK",
             {
                 "schema": "capabilities/v1",
-                "node_version": "0.5.5",
+                "node_version": "0.6.0",
                 "capabilities": ["telemetry/v1"],
             },
             "",
@@ -17415,7 +17027,7 @@ node_id = sys.argv[2]
 (root / "config.toml").write_text("# minimal\n", encoding="utf-8")
 PY
 export VCL_FAKE_STATE_DIR="$UPG_STATE"
-export VCL_FAKE_NODE_VERSION=0.5.5
+export VCL_FAKE_NODE_VERSION=0.6.0
 export VCL_FAKE_TELEMETRY_AUDIT=1
 export VCL_FAKE_RESTART_COUNT=3
 fleet telemetry lax --json >/dev/null
@@ -17429,159 +17041,19 @@ assert doc.get("restart_count") == 3, doc
 PY
 unset VCL_FAKE_TELEMETRY_AUDIT VCL_FAKE_RESTART_COUNT
 
-# G1: upgrade migrate inject fail (before happy path)
-UPG_FAIL_HOME="${TEST_TMP}/upg050-fail-fleet"
-UPG_FAIL_STATE="${TEST_TMP}/upg050-fail-state"
-rm -rf "$UPG_FAIL_STATE"
-mkdir -p "$UPG_FAIL_STATE/lax"
-python3 - "$UPG_FAIL_STATE/lax" "$OBS050_NODE_ID" <<'PY'
-import json, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-node_id = sys.argv[2]
-(root / "VERSION").write_text("0.3.1\n", encoding="utf-8")
-(root / "state.json").write_text(json.dumps({
-    "project_version": "0.3.1",
-    "node": {"node_id": node_id, "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
-}) + "\n", encoding="utf-8")
-(root / "identity.json").write_text(json.dumps({
-    "schema_version": 1,
-    "vincula_version": "0.3.1",
-    "node_id": node_id,
-    "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-    "node_name": "lax",
-    "utc_now": "2026-08-16T00:00:00Z",
-}) + "\n", encoding="utf-8")
-(root / "users.json").write_text('{"schema_version": 2, "users": []}\n', encoding="utf-8")
-(root / "config.toml").write_text("# minimal\n", encoding="utf-8")
-PY
-export VCL_FLEET_HOME="$UPG_FAIL_HOME"
-assert_success "upg050-fail fleet init" fleet init
-assert_success "upg050-fail add lax" \
-  fleet node add lax --host 203.0.113.10 --offline --node-id "$OBS050_NODE_ID" \
-  --identity-file "$OBS050_KEY"
-export VCL_FAKE_STATE_DIR="$UPG_FAIL_STATE"
-export VCL_FAKE_UPGRADE=1
-export VCL_FAKE_MIGRATE_FAIL=1
-if [[ ! -f "${PROJECT_DIR}/dist/vincula-node-0.5.5.tar.gz" ]]; then
-  bash "${PROJECT_DIR}/scripts/build-release.sh" >/dev/null
-fi
-UPG_FAIL_PAYLOAD="${TEST_TMP}/upg050-fail-payload"
-mkdir -p "$UPG_FAIL_PAYLOAD"
-cp -f "${PROJECT_DIR}/dist/vincula-node-0.5.5.tar.gz" "$UPG_FAIL_PAYLOAD/"
-python3 - "$UPG_FAIL_PAYLOAD" <<'PY'
-import hashlib, json
-from pathlib import Path
-root = Path(__import__("sys").argv[1])
-tar = root / "vincula-node-0.5.5.tar.gz"
-digest = hashlib.sha256(tar.read_bytes()).hexdigest()
-(root / "vincula-node-0.5.5.tar.gz.sha256").write_text(
-    f"{digest}  vincula-node-0.5.5.tar.gz\n", encoding="utf-8"
-)
-(root / "payload-manifest.json").write_text(
-    json.dumps({"controller_version": "0.5.5", "node_payload_version": "0.5.5", "sha256": digest,
-                "supported_os": ["debian12"], "supported_arch": ["amd64"]}, indent=2) + "\n",
-    encoding="utf-8",
-)
-PY
-export VCL_NODE_ARCHIVE="$UPG_FAIL_PAYLOAD/vincula-node-0.5.5.tar.gz"
-upg_fail_rc=0
-upg_fail_err=$(fleet node upgrade apply lax --yes --json 2>&1) || upg_fail_rc=$?
-assert_equal "upg050 migrate fail exits non-zero" 1 "$upg_fail_rc"
-assert_success "upg050 failure actually reached migrate" \
-  grep -q 'remote migrate failed:.*migrate failed' <<< "$upg_fail_err"
-unset VCL_FAKE_MIGRATE_FAIL
-
-# G1: upgrade apply happy path (fake migrate)
-UPG_OK_STATE="${TEST_TMP}/upg050-ok-state"
-rm -rf "$UPG_OK_STATE"
-mkdir -p "$UPG_OK_STATE/lax"
-python3 - "$UPG_OK_STATE/lax" "$OBS050_NODE_ID" <<'PY'
-import json, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-node_id = sys.argv[2]
-(root / "VERSION").write_text("0.3.1\n", encoding="utf-8")
-(root / "state.json").write_text(json.dumps({
-    "project_version": "0.3.1",
-    "node": {"node_id": node_id, "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
-}) + "\n", encoding="utf-8")
-(root / "identity.json").write_text(json.dumps({
-    "schema_version": 1,
-    "vincula_version": "0.3.1",
-    "node_id": node_id,
-    "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-    "node_name": "lax",
-    "utc_now": "2026-08-16T00:00:00Z",
-}) + "\n", encoding="utf-8")
-(root / "users.json").write_text('{"schema_version": 2, "users": []}\n', encoding="utf-8")
-(root / "config.toml").write_text("# minimal\n", encoding="utf-8")
-PY
-export VCL_FAKE_STATE_DIR="$UPG_OK_STATE"
+# The baseline must refuse old Nodes before uploading a staged helper.
 unset VCL_FAKE_NODE_VERSION
-UPG_PAYLOAD="${TEST_TMP}/upg050-payload"
-if [[ ! -f "${PROJECT_DIR}/dist/vincula-node-0.5.5.tar.gz" ]]; then
-  assert_success "upg050 build node release" bash "${PROJECT_DIR}/scripts/build-release.sh"
-fi
-mkdir -p "$UPG_PAYLOAD"
-cp -f "${PROJECT_DIR}/dist/vincula-node-0.5.5.tar.gz" "$UPG_PAYLOAD/"
-python3 - "$UPG_PAYLOAD" <<'PY'
-import hashlib, json
-from pathlib import Path
-root = Path(__import__("sys").argv[1])
-tar = root / "vincula-node-0.5.5.tar.gz"
-digest = hashlib.sha256(tar.read_bytes()).hexdigest()
-(root / "vincula-node-0.5.5.tar.gz.sha256").write_text(
-    f"{digest}  vincula-node-0.5.5.tar.gz\n", encoding="utf-8"
-)
-(root / "payload-manifest.json").write_text(
-    json.dumps({"controller_version": "0.5.5", "node_payload_version": "0.5.5", "sha256": digest,
-                "supported_os": ["debian12"], "supported_arch": ["amd64"]}, indent=2) + "\n",
-    encoding="utf-8",
-)
-PY
 export VCL_FLEET_HOME="$OBS050_HOME"
-export VCL_NODE_ARCHIVE="$UPG_PAYLOAD/vincula-node-0.5.5.tar.gz"
-export VCL_FAKE_UPGRADE=1
-UPG_ARGV_LOG="${TEST_TMP}/upg050-argv.log"
-export VCL_FAKE_SSH_ARGV_LOG="$UPG_ARGV_LOG"
-upg_apply_json=$(fleet node upgrade apply lax --yes --json)
-assert_success "upg050 apply success" python3 - "$upg_apply_json" <<'PY'
-import json, sys
-doc = json.loads(sys.argv[1])
-assert doc.get("ok") is True, doc
-assert doc.get("state") == "SUCCESS", doc
-assert doc.get("to_version") == "0.5.5", doc
-assert doc.get("credential_class") == "admin", doc
-PY
-post_cap=$(fleet capabilities lax --json)
-assert_success "upg050 post-upgrade capabilities OK" python3 - "$post_cap" <<'PY'
-import json, sys
-doc = json.loads(sys.argv[1])
-assert doc.get("state") == "OK", doc
-PY
-assert_success "upg050 apply uses admin identity in SSH log" \
-  test -s "$UPG_ARGV_LOG" && grep -q 'upgrade_prepare.py' "$UPG_ARGV_LOG"
-assert_success "upg050 journal has node_upgrade" \
-  grep -q '"operation": "node_upgrade"' "$OBS050_HOME/ui-runtime/operations.jsonl"
-assert_success "upg050 journal redacts secrets" \
-  python3 - "$OBS050_HOME/ui-runtime/operations.jsonl" <<'PY'
-import json, sys
-from pathlib import Path
-for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
-    if not line.strip():
-        continue
-    row = json.loads(line)
-    if row.get("operation") != "node_upgrade":
-        continue
-    blob = json.dumps(row)
-    assert "vless://" not in blob
-PY
+export VCL_FAKE_SSH_ARGV_LOG="$TEST_TMP/upg-refused.argv"
+: >"$VCL_FAKE_SSH_ARGV_LOG"
+unset VCL_FAKE_STATE_DIR
+VCL_FAKE_NODE_VERSION=0.5.5 assert_failure "first-generation apply refused" fleet node upgrade apply lax --yes --json
+assert_success "upgrade inspects identity" grep -q identity "$VCL_FAKE_SSH_ARGV_LOG"
+assert_failure "refused upgrade cannot mutate the node" \
+  grep -Eq 'upgrade_prepare|vincula.sh|mktemp|checkpoint|rollback' "$VCL_FAKE_SSH_ARGV_LOG"
+unset VCL_FAKE_UPGRADE VCL_NODE_ARCHIVE VCL_FAKE_SSH_ARGV_LOG VCL_FAKE_STATE_DIR
 
-unset VCL_FAKE_UPGRADE VCL_NODE_ARCHIVE VCL_FAKE_SSH_ARGV_LOG
-unset VCL_FAKE_STATE_DIR VCL_FAKE_NODE_VERSION
-
-# --- G2 mixed-version fleet (0.3.x + 0.5.5) ---
+# --- G2 mixed-version fleet (0.3.x + 0.6.0) ---
 MIX050_HOME="${TEST_TMP}/mix050-fleet"
 MIX050_SAVED=$VCL_FLEET_HOME
 export VCL_FLEET_HOME="$MIX050_HOME"
@@ -17592,7 +17064,7 @@ assert_success "mix050 add lax" \
 assert_success "mix050 add obsnode" \
   fleet node add obsnode --host 203.0.113.19 --offline --node-id "$TEST_OBSNODE_ID" \
   --identity-file "$OBS050_KEY"
-mix_cap_lax=$(fleet capabilities lax --json)
+mix_cap_lax=$(VCL_FAKE_NODE_VERSION=0.3.1 fleet capabilities lax --json)
 mix_cap_obs=$(fleet capabilities obsnode --json)
 assert_success "mix050 lax UNSUPPORTED" python3 - "$mix_cap_lax" <<'PY'
 import json, sys
@@ -17707,7 +17179,7 @@ assert ck.returncode == 0, ck.stderr
 doc = json.loads(ck.stdout)
 assert doc.get("ok") is True and doc.get("path"), doc
 # Simulate post-migrate VERSION bump
-(node / "VERSION").write_text("0.5.5\n", encoding="utf-8")
+(node / "VERSION").write_text("0.6.0\n", encoding="utf-8")
 rb = subprocess.run(
     [
         sys.executable,
@@ -17744,7 +17216,7 @@ ck2 = subprocess.run(
         "root@203.0.113.10",
         "--",
         "bash",
-        "/tmp/stage/vincula-node-0.5.5/bin/vincula",
+        "/tmp/stage/vincula-node-0.6.0/bin/vincula",
         "upgrade",
         "checkpoint",
         "--json",
@@ -17773,7 +17245,7 @@ B6_SAVED_ALREADY=${VCL_FAKE_ALREADY_VINCULA:-}
 
 HK="$(fingerprint_of "$LAX_HOSTKEY_PUB")"
 
-B6_PAYLOAD_SRC="${PROJECT_DIR}/dist/vincula-node-0.5.5.tar.gz"
+B6_PAYLOAD_SRC="${PROJECT_DIR}/dist/vincula-node-0.6.0.tar.gz"
 if [[ ! -f "$B6_PAYLOAD_SRC" ]]; then
   assert_success "B6 build node release for offline suite" \
     bash "${PROJECT_DIR}/scripts/build-release.sh"
@@ -17782,21 +17254,21 @@ fi
 b6_stage_payload() {
   local root=$1
   mkdir -p "$root"
-  cp -f "$B6_PAYLOAD_SRC" "$root/vincula-node-0.5.5.tar.gz"
+  cp -f "$B6_PAYLOAD_SRC" "$root/vincula-node-0.6.0.tar.gz"
   python3 - "$root" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-tar = root / "vincula-node-0.5.5.tar.gz"
+tar = root / "vincula-node-0.6.0.tar.gz"
 digest = hashlib.sha256(tar.read_bytes()).hexdigest()
-(root / "vincula-node-0.5.5.tar.gz.sha256").write_text(
-    f"{digest}  vincula-node-0.5.5.tar.gz\n", encoding="utf-8"
+(root / "vincula-node-0.6.0.tar.gz.sha256").write_text(
+    f"{digest}  vincula-node-0.6.0.tar.gz\n", encoding="utf-8"
 )
 (root / "payload-manifest.json").write_text(
     json.dumps(
         {
-            "controller_version": "0.4.2",
-            "node_payload_version": "0.5.5",
+            "controller_version": "0.6.0", "build_id": "0.6.0-dev.1",
+            "node_payload_version": "0.6.0",
             "sha256": digest,
             "supported_os": [
                 "debian12",
@@ -17816,7 +17288,7 @@ PY
 }
 
 b6_stage_payload "${TEST_TMP}/b6-good-payload"
-export VCL_NODE_ARCHIVE="${TEST_TMP}/b6-good-payload/vincula-node-0.5.5.tar.gz"
+export VCL_NODE_ARCHIVE="${TEST_TMP}/b6-good-payload/vincula-node-0.6.0.tar.gz"
 
 # B6-T1: add≡adopt; add --offline≡register (SSH counter zero)
 B6A=$TEST_TMP/b6-alias
@@ -17861,11 +17333,11 @@ python3 - "${TEST_TMP}/b6-dig-payload" <<'PY'
 import hashlib, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-tar = root / "vincula-node-0.5.5.tar.gz"
+tar = root / "vincula-node-0.6.0.tar.gz"
 actual = hashlib.sha256(tar.read_bytes()).hexdigest()
 bad = ("0" if actual[0] != "0" else "1") + actual[1:]
-(root / "vincula-node-0.5.5.tar.gz.sha256").write_text(
-    f"{bad}  vincula-node-0.5.5.tar.gz\n", encoding="utf-8"
+(root / "vincula-node-0.6.0.tar.gz.sha256").write_text(
+    f"{bad}  vincula-node-0.6.0.tar.gz\n", encoding="utf-8"
 )
 PY
 B6D=$TEST_TMP/b6-dig-home
@@ -17876,7 +17348,7 @@ assert_success "B6 dig home init" fleet init
 export VCL_FAKE_PROVISION=1
 export VCL_FAKE_SSH_ARGV_LOG=$TEST_TMP/b6-d.argv
 export VCL_FAKE_STATE_DIR="${TEST_TMP}/b6-dig-state"
-export VCL_NODE_ARCHIVE="${TEST_TMP}/b6-dig-payload/vincula-node-0.5.5.tar.gz"
+export VCL_NODE_ARCHIVE="${TEST_TMP}/b6-dig-payload/vincula-node-0.6.0.tar.gz"
 b6_dig_rc=0
 b6_dig_err=$(fleet node provision dig --host 203.0.113.10 --host-key "$HK" 2>&1) || b6_dig_rc=$?
 if (( b6_dig_rc != 0 )); then
@@ -17888,7 +17360,7 @@ assert_success "B6 dig msg" grep -qi 'digest mismatch' <<<"$b6_dig_err"
 assert_failure "B6 no install" grep -q 'vincula.sh' "$TEST_TMP/b6-d.argv"
 
 # B6-T4: preflight failure modes + AC-4.2-03
-export VCL_NODE_ARCHIVE="${TEST_TMP}/b6-good-payload/vincula-node-0.5.5.tar.gz"
+export VCL_NODE_ARCHIVE="${TEST_TMP}/b6-good-payload/vincula-node-0.6.0.tar.gz"
 unset VCL_FAKE_PROVISION
 unset VCL_FAKE_STATE_DIR
 B6PF=$TEST_TMP/b6-preflight
@@ -17930,9 +17402,11 @@ assert_success "B6 ok home init" fleet init
 export VCL_FAKE_PROVISION=1
 export VCL_FAKE_SSH_ARGV_LOG=$TEST_TMP/b6-ok.argv
 export VCL_FAKE_STATE_DIR="${TEST_TMP}/b6-ok-state"
-export VCL_NODE_ARCHIVE="${TEST_TMP}/b6-good-payload/vincula-node-0.5.5.tar.gz"
+export VCL_NODE_ARCHIVE="${TEST_TMP}/b6-good-payload/vincula-node-0.6.0.tar.gz"
 assert_success "B6 prov ok" \
-  fleet node provision provn --host 203.0.113.10 --host-key "$HK" --server 203.0.113.10 --no-sync
+  fleet node provision provn --host 203.0.113.10 --host-key "$HK" --server 203.0.113.10 --no-sync --sni www.cisco.com
+assert_success "B6 preflight uses selected SNI" grep -Fq 'https://www.cisco.com/' "$TEST_TMP/b6-ok.argv"
+assert_success "B6 installer uses selected SNI" grep -Fq 'VCL_REALITY_HOST=www.cisco.com' "$TEST_TMP/b6-ok.argv"
 assert_success "B6 prov list" grep -q '^provn ' <<< "$(fleet node list)"
 assert_success "B6 sha256 -c" grep -q 'sha256sum' "$TEST_TMP/b6-ok.argv"
 assert_success "B6 installer" grep -q 'vincula.sh' "$TEST_TMP/b6-ok.argv"
@@ -17971,7 +17445,7 @@ assert_success "LIVE-P1 missing python3 provision succeeds" \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/live-py-state" \
     VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/live-py.argv" \
     VCL_FLEET_HOME="${TEST_TMP}/live-py-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$LIVE_HK" <<'PY'
 import importlib.util, os, subprocess, sys
 from pathlib import Path
@@ -18024,7 +17498,7 @@ assert_success "LIVE-P1 apt failure is zero install and zero register" \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/live-apt-state" \
     VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/live-apt.argv" \
     VCL_FLEET_HOME="${TEST_TMP}/live-apt-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$LIVE_HK" <<'PY'
 import importlib.util, io, os, subprocess, sys
 from pathlib import Path
@@ -18071,14 +17545,14 @@ PY
 
 mkdir -p "${TEST_TMP}/live-root-state" "${TEST_TMP}/live-root-home"
 : >"${TEST_TMP}/live-root.argv"
-assert_success "LIVE-P1 root installer is env VCL_SERVER then bash" \
+assert_success "LIVE-P1 root installer pins server and SNI" \
   env \
     VCL_FAKE_PROVISION=1 \
     VCL_FAKE_UID=0 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/live-root-state" \
     VCL_FAKE_SSH_ARGV_LOG="${TEST_TMP}/live-root.argv" \
     VCL_FLEET_HOME="${TEST_TMP}/live-root-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$LIVE_HK" <<'PY'
 import importlib.util, json, os, subprocess, sys
 from pathlib import Path
@@ -18115,8 +17589,7 @@ for line in Path(os.environ["VCL_FAKE_SSH_ARGV_LOG"]).read_text(encoding="utf-8"
     argv = json.loads(line).get("argv") or []
     if argv and argv[0] == "env" and any("vincula.sh" in str(a) for a in argv):
         assert argv[0] == "env", argv
-        assert argv[1] == "VCL_SERVER=203.0.113.99", argv
-        assert argv[2] == "bash", argv
+        assert argv[1:4] == ["VCL_SERVER=203.0.113.99", "VCL_REALITY_HOST=www.apple.com", "bash"], argv
         found = True
         break
 assert found
@@ -18130,7 +17603,7 @@ assert_success "LIVE-P2 human progress and heartbeat go to stderr" \
     VCL_PROVISION_HEARTBEAT_SECONDS=0.2 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/live-hb-state" \
     VCL_FLEET_HOME="${TEST_TMP}/live-hb-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$LIVE_HK" <<'PY'
 import importlib.util, io, os, subprocess, sys
 
@@ -18212,7 +17685,7 @@ assert_success "LIVE-P2 installer 1MiB stdout completes (not timeout)" \
     VCL_PROVISION_INSTALL_TIMEOUT=15 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/live-1m-state" \
     VCL_FLEET_HOME="${TEST_TMP}/live-1m-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$LIVE_HK" <<'PY'
 import importlib.util, os, subprocess, sys, time
 
@@ -18252,7 +17725,7 @@ export HOME=$LIVE_JSON_HOME VCL_FLEET_HOME=$LIVE_JSON_HOME
 assert_success "LIVE-P2 json home init" fleet init
 export VCL_FAKE_PROVISION=1
 export VCL_FAKE_STATE_DIR="$LIVE_JSON_STATE"
-export VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.5.5.tar.gz"
+export VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.6.0.tar.gz"
 json_rc=0
 json_out=$(fleet node provision jsontest --host 203.0.113.10 --host-key "$LIVE_HK" \
   --server 203.0.113.10 --no-sync --json 2>"${TEST_TMP}/live-json.err") || json_rc=$?
@@ -18278,7 +17751,7 @@ assert_success "LIVE-P2 install failure redacts secrets" \
     VCL_FAKE_INSTALL_FAIL=1 \
     VCL_FAKE_STATE_DIR="${TEST_TMP}/live-sec-state" \
     VCL_FLEET_HOME="${TEST_TMP}/live-sec-home" \
-    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.5.5.tar.gz" \
+    VCL_NODE_ARCHIVE="${TEST_TMP}/live-p1-payload/vincula-node-0.6.0.tar.gz" \
   python3 - "$PROJECT_DIR/lib/vincula-fleet.py" "$LIVE_HK" <<'PY'
 import importlib.util, io, os, subprocess, sys
 

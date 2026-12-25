@@ -56,26 +56,13 @@ for f in tests/fixtures/schemas/history-coverage/*.json; do
   install -D -m 0644 "$f" "${OUT}/${f}"
 done
 
+# Never heal a stale checkout during packaging. Verify the exact file set and bytes.
 (
   cd "$OUT"
-  : > release.lock
-  for f in vincula.sh vincula-bootstrap.sh bin/vincula lib/vincula-common.sh lib/legacy_seed.py lib/sing-box-release.sh lib/vincula-accountd.py \
-           lib/accountd_runtime.py lib/observer.py lib/vincula-observer.socket lib/vincula-observer@.service lib/vincula-stats.py lib/vincula-audit.py lib/vincula-backup.py lib/upgrade_prepare.py lib/telemetry_snapshot.py lib/inspect_snapshot.py lib/storage_v5.py lib/verify_snapshot.py lib/config_transaction.py lib/vincula-accountd.service; do
-    sha256sum -- "$f" >> release.lock
-  done
-  sha256sum -- vincula.sh | tee vincula.sh.sha256 >/dev/null
-)
-
-bash "${ROOT}/scripts/gen-release-lock.sh" >/dev/null
-
-while read -r digest path; do
-  [[ -n "${digest:-}" && -n "${path:-}" ]] || continue
-  actual=$(sha256sum -- "${OUT}/${path}" | awk '{print $1}')
-  [[ "$actual" == "$digest" ]] || {
-    printf 'ERROR: digest mismatch for %s (lock=%s actual=%s)\n' "$path" "$digest" "$actual" >&2
-    exit 1
-  }
-done < "${OUT}/release.lock"
+  sha256sum -- "${FILES[@]}" | cmp - "$ROOT/release.lock" || exit 1
+  sha256sum -- vincula.sh | cmp - "$ROOT/vincula.sh.sha256" || exit 1
+  install -m 0644 "$ROOT/release.lock" "$ROOT/vincula.sh.sha256" .
+) || { printf 'ERROR: stale source lock. Run scripts/gen-release-lock.sh and review changes.\n' >&2; exit 1; }
 
 rm -f -- "$ARCHIVE" "${ARCHIVE}.sha256"
 # Deterministic tar: sorted names, fixed mtime/owner (SOURCE_DATE_EPOCH or HEAD).

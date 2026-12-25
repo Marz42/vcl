@@ -132,7 +132,7 @@ assert_equal "pins arm64 archive digest" \
 assert_equal "builds immutable amd64 release URL" \
   "https://github.com/SagerNet/sing-box/releases/download/v1.13.18/sing-box-1.13.18-linux-amd64.tar.gz" \
   "$(release_asset_url amd64)"
-assert_equal "runs when read from standard input" "vincula 0.5.5" \
+assert_equal "runs when read from standard input" "vincula 0.6.0" \
   "$(VINCULA_ROOT="${PROJECT_DIR}" bash -s -- --version < "${PROJECT_DIR}/vincula.sh")"
 assert_equal "uses vincula state directory" "/etc/vincula" "$STATE_DIR"
 assert_equal "uses vincula lib directory" "/usr/local/lib/vincula" "$LIB_DIR"
@@ -143,28 +143,29 @@ assert_success "flags RFC1918 192.168/16 as unusable public address" is_private_
 assert_success "flags CGNAT as unusable public address" is_private_or_reserved_ipv4 100.64.0.1
 assert_success "flags TEST-NET-3 as reserved" is_private_or_reserved_ipv4 203.0.113.10
 assert_failure "does not flag 8.8.8.8 as private" is_private_or_reserved_ipv4 8.8.8.8
-assert_success "migrates from 0.1.0" is_supported_upgrade_from 0.1.0
-assert_success "migrates from 0.1.4" is_supported_upgrade_from 0.1.4
-assert_success "migrates from 0.1.5" is_supported_upgrade_from 0.1.5
-assert_success "migrates from 0.2.0" is_supported_upgrade_from 0.2.0
-assert_success "migrates from 0.2.1" is_supported_upgrade_from 0.2.1
-assert_success "migrates from 0.2.2" is_supported_upgrade_from 0.2.2
-assert_success "migrates from 0.2.3" is_supported_upgrade_from 0.2.3
-assert_success "migrates from 0.2.4" is_supported_upgrade_from 0.2.4
-assert_success "migrates from 0.2.5" is_supported_upgrade_from 0.2.5
-assert_success "migrates from 0.2.6" is_supported_upgrade_from 0.2.6
-assert_success "migrates from 0.2.7" is_supported_upgrade_from 0.2.7
-assert_success "migrates from 0.2.8" is_supported_upgrade_from 0.2.8
-assert_success "migrates from 0.2.9" is_supported_upgrade_from 0.2.9
-assert_success "migrates from 0.3.0" is_supported_upgrade_from 0.3.0
-assert_success "migrates from 0.3.1-dev" is_supported_upgrade_from 0.3.1-dev
-assert_success "migrates from 0.3.1-rc1" is_supported_upgrade_from 0.3.1-rc1
-assert_success "migrates from 0.3.1-rc2" is_supported_upgrade_from 0.3.1-rc2
-assert_success "migrates from 0.3.1" is_supported_upgrade_from 0.3.1
-assert_success "migrates from 0.3.2" is_supported_upgrade_from 0.3.2
-assert_success "migrates from 0.5.0" is_supported_upgrade_from 0.5.0
-assert_success "migrates from 0.5.1" is_supported_upgrade_from 0.5.1
-assert_failure "does not migrate the current version" is_supported_upgrade_from 0.5.5
+assert_failure "refuses first-generation upgrade from 0.1.0" is_supported_upgrade_from 0.1.0
+assert_failure "refuses first-generation upgrade from 0.1.4" is_supported_upgrade_from 0.1.4
+assert_failure "refuses first-generation upgrade from 0.1.5" is_supported_upgrade_from 0.1.5
+assert_failure "refuses first-generation upgrade from 0.2.0" is_supported_upgrade_from 0.2.0
+assert_failure "refuses first-generation upgrade from 0.2.1" is_supported_upgrade_from 0.2.1
+assert_failure "refuses first-generation upgrade from 0.2.2" is_supported_upgrade_from 0.2.2
+assert_failure "refuses first-generation upgrade from 0.2.3" is_supported_upgrade_from 0.2.3
+assert_failure "refuses first-generation upgrade from 0.2.4" is_supported_upgrade_from 0.2.4
+assert_failure "refuses first-generation upgrade from 0.2.5" is_supported_upgrade_from 0.2.5
+assert_failure "refuses first-generation upgrade from 0.2.6" is_supported_upgrade_from 0.2.6
+assert_failure "refuses first-generation upgrade from 0.2.7" is_supported_upgrade_from 0.2.7
+assert_failure "refuses first-generation upgrade from 0.2.8" is_supported_upgrade_from 0.2.8
+assert_failure "refuses first-generation upgrade from 0.2.9" is_supported_upgrade_from 0.2.9
+assert_failure "refuses first-generation upgrade from 0.3.0" is_supported_upgrade_from 0.3.0
+assert_failure "refuses first-generation upgrade from 0.3.1-dev" is_supported_upgrade_from 0.3.1-dev
+assert_failure "refuses first-generation upgrade from 0.3.1-rc1" is_supported_upgrade_from 0.3.1-rc1
+assert_failure "refuses first-generation upgrade from 0.3.1-rc2" is_supported_upgrade_from 0.3.1-rc2
+assert_failure "refuses first-generation upgrade from 0.3.1" is_supported_upgrade_from 0.3.1
+assert_failure "refuses first-generation upgrade from 0.3.2" is_supported_upgrade_from 0.3.2
+assert_failure "refuses first-generation upgrade from 0.5.0" is_supported_upgrade_from 0.5.0
+assert_failure "refuses first-generation upgrade from 0.5.1" is_supported_upgrade_from 0.5.1
+assert_failure "refuses last first-generation version" is_supported_upgrade_from 0.5.5
+assert_failure "does not migrate the current version" is_supported_upgrade_from 0.6.0
 assert_failure "does not migrate 0.3.0-dev" is_supported_upgrade_from 0.3.0-dev
 
 assert_equal "D18 730 from 0.2.6 becomes 90" "90" "$(migrate_legacy_daily_retention 0.2.6 730)"
@@ -211,7 +212,15 @@ assert_failure "default REALITY host is not on the pinned known-bad list" \
   is_known_bad_reality_host "$DEFAULT_REALITY_HOST"
 
 assert_equal "uses default REALITY host when unset" "$DEFAULT_REALITY_HOST" \
-  "$(VCL_REALITY_HOST= select_reality_host)"
+  "$(unset VCL_REALITY_HOST; select_reality_host)"
+assert_equal "fresh default SNI" "www.apple.com" "$DEFAULT_REALITY_HOST"
+for invalid in '' ' ' 'https://www.apple.com' 'www.apple.com:443' 'www.apple.com.' '127.0.0.1' 'foo..bar' 'www\.apple.com'; do
+  if (VCL_REALITY_HOST=$invalid select_reality_host) >/dev/null 2>&1; then
+    fail "invalid explicit SNI accepted"
+  else
+    pass "invalid explicit SNI rejected"
+  fi
+done
 assert_equal "respects explicit REALITY host" "www.example.com" \
   "$(VCL_REALITY_HOST=www.example.com select_reality_host)"
 
@@ -522,7 +531,7 @@ assert_success "renders syntactically valid helper" bash -n "${TEST_TMP}/vincula
 assert_success "renders expected service user" grep -q '^User=sing-box$' "${TEST_TMP}/sing-box.service"
 assert_success "renders low-port capability" grep -q '^AmbientCapabilities=CAP_NET_BIND_SERVICE$' "${TEST_TMP}/sing-box.service"
 assert_success "unit disables Go MPTCP listeners" grep -q '^Environment=GODEBUG=multipathtcp=0$' "${TEST_TMP}/sing-box.service"
-assert_success "keeps management state private by design" grep -q '^project_version = "0.5.5"$' "${TEST_TMP}/config.toml"
+assert_success "keeps management state private by design" grep -q '^project_version = "0.6.0"$' "${TEST_TMP}/config.toml"
 assert_success "render_settings snapshot has daily retention 90" \
   grep -q '^accounting_daily_retention_days = 90$' "${TEST_TMP}/config.toml"
 render_settings "${TEST_TMP}/settings-ret-default.toml" 203.0.113.10 443 www.cloudflare.com amd64 9090 test-secret
@@ -607,7 +616,7 @@ assert_success "capabilities/v1 valid fixture parses" \
 assert_success "telemetry/v1 valid fixture parses" \
   python3 -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' \
   "${PROJECT_DIR}/tests/fixtures/schemas/telemetry/v1-valid.json"
-assert_success "0.5.5 capabilities contract assembly" python3 - "$VINCULA_VERSION" <<'PY'
+assert_success "0.6.0 capabilities contract assembly" python3 - "$VINCULA_VERSION" <<'PY'
 import json, sys
 version = sys.argv[1]
 doc = {
@@ -794,6 +803,12 @@ else
   fail "cmd_verify --json emits identity proxy accounting checks"
 fi
 assert_success "unit is labeled as vincula-managed" grep -q 'managed by vincula' "${TEST_TMP}/sing-box.service"
+assert_success "guard verifies transaction before serving" grep -Fq 'config_transaction.py guard-start' "$TEST_TMP/sing-box.service"
+assert_success "fresh node installs guard before service" python3 - "$PROJECT_DIR/vincula.sh" <<'PY'
+import pathlib, sys
+body = pathlib.Path(sys.argv[1]).read_text().split("install_new_node() {", 1)[1]
+assert body.index("install_accountd_artifacts") < body.index("systemctl enable --now sing-box.service")
+PY
 assert_success "unit checks config before start" grep -q '^ExecStartPre=/usr/local/bin/sing-box check -c /etc/sing-box/config.json$' "${TEST_TMP}/sing-box.service"
 assert_success "unit has Managed-By ownership marker" unit_has_vincula_marker "${TEST_TMP}/sing-box.service"
 assert_success "helper has Managed-By ownership marker" helper_has_vincula_marker "${TEST_TMP}/vincula"
@@ -958,7 +973,8 @@ assert_success "installer defines TELEMETRY_PY" \
   grep -q 'TELEMETRY_PY=' "${PROJECT_DIR}/vincula.sh"
 assert_failure "release.lock does not include event schema" \
   grep -q 'vincula-event.schema.json' "${PROJECT_DIR}/release.lock"
-assert_equal "release.lock has 20 first-party files" "20" \
+assert_success "release.lock includes transaction manager" grep -q 'lib/config_transaction.py$' "$PROJECT_DIR/release.lock"
+assert_equal "release.lock has 21 first-party files" "21" \
   "$(wc -l < "${PROJECT_DIR}/release.lock" | tr -d ' ')"
 assert_failure "release.lock does not include vincula-fleet.py" \
   grep -q 'vincula-fleet' "${PROJECT_DIR}/release.lock"
@@ -1021,8 +1037,11 @@ assert_equal "keeps a healthy REALITY host during migration" "www.cloudflare.com
   "$(resolve_migration_reality_host www.cloudflare.com)"
 assert_failure "refuses known-bad REALITY host without VCL_REALITY_HOST" \
   resolve_migration_reality_host www.microsoft.com
-assert_equal "replaces known-bad REALITY host when VCL_REALITY_HOST is set" "www.cloudflare.com" \
-  "$(VCL_REALITY_HOST=www.cloudflare.com resolve_migration_reality_host www.microsoft.com)"
+if VCL_REALITY_HOST=www.apple.com resolve_migration_reality_host www.microsoft.com; then
+  fail "a stored bad SNI must not be silently replaced"
+else
+  pass "a stored bad SNI requires explicit maintenance"
+fi
 
 write_backup_marker "${TEST_TMP}" 0.1.4
 assert_success "recognizes a marked Vincula backup directory" is_vincula_backup_dir "$TEST_TMP"
@@ -1060,8 +1079,8 @@ assert_success "accountd unit After=sing-box" \
   grep -q 'After=.*sing-box.service' "${PROJECT_DIR}/lib/vincula-accountd.service"
 assert_success "accountd unit has NoNewPrivileges" \
   grep -q '^NoNewPrivileges=true$' "${PROJECT_DIR}/lib/vincula-accountd.service"
-assert_success "accountd unit version stamp is 0.5.5" \
-  grep -q 'Vincula-Version: 0.5.5' "${PROJECT_DIR}/lib/vincula-accountd.service"
+assert_success "accountd unit version stamp is 0.6.0" \
+  grep -q 'Vincula-Version: 0.6.0' "${PROJECT_DIR}/lib/vincula-accountd.service"
 assert_success "accountd unit has ProtectKernelTunables" \
   grep -q '^ProtectKernelTunables=true$' "${PROJECT_DIR}/lib/vincula-accountd.service"
 assert_success "accountd unit has ProtectKernelModules" \
@@ -1257,7 +1276,7 @@ assert_success "dist archive exists" \
   test -f "${PROJECT_DIR}/dist/vincula-node-${VINCULA_VERSION}.tar.gz"
 assert_failure "legacy dist archive name is unused" \
   test -f "${PROJECT_DIR}/dist/vincula-${VINCULA_VERSION}.tar.gz"
-assert_equal "dist node release.lock has 20 first-party files" "20" \
+assert_equal "dist node release.lock has 21 first-party files" "21" \
   "$(wc -l < "${PROJECT_DIR}/dist/vincula-node-${VINCULA_VERSION}/release.lock" | tr -d ' ')"
 assert_success "dist node release.lock includes vincula-backup.py" \
   grep -q 'lib/vincula-backup.py' "${PROJECT_DIR}/dist/vincula-node-${VINCULA_VERSION}/release.lock"
@@ -6818,6 +6837,17 @@ conn.close()
 restore_src = base / "restore-src.tar"
 mod.create_backup(state_dir, db, include_secrets=False, output=restore_src)
 
+# Preserve first-generation archives as negative inputs. The current CLI only
+# restores same-generation archives, including stored non-default SNI values.
+paired = base / "paired-node"
+paired.mkdir()
+for filename in ("config.toml", "users.json", "state.json", "VERSION"):
+    data = (state_dir / filename).read_bytes()
+    if filename != "users.json":
+        data = data.replace(b"0.3.0", b"0.6.0")
+    (paired / filename).write_bytes(data)
+mod.create_backup(paired, db, include_secrets=False, output=base / "restore-060.tar")
+
 os.environ["VCL_AGE_BIN"] = str(fake_age)
 
 # TASK 16: preflight
@@ -7086,9 +7116,18 @@ cli_restore() {
   VCL_RESTORE_CLASH_SECRET="cli-clash" \
     "${restore_cli_root}/bin/vincula" "$@"
 }
+legacy_restore_rc=0
+legacy_restore_out=$(cli_restore --json --reissue-output "$restore_backups/legacy-reissue.csv" \
+  "$BACKUP_DIR/restore-src.tar" 2>&1) || legacy_restore_rc=$?
+if (( legacy_restore_rc != 0 )) && [[ "$legacy_restore_out" == *unsupported* &&
+    ! -e "$restore_fresh/VERSION" && ! -e "$restore_backups/legacy-reissue.csv" ]]; then
+  pass "0.6.0 restore refuses a first-generation backup without committing"
+else
+  fail "0.6.0 first-generation backup boundary"
+fi
 cli_restore_rc=0
 cli_restore_out=$(cli_restore --json --reissue-output "${restore_backups}/cli-reissue.csv" \
-  "${BACKUP_DIR}/restore-src.tar" 2>/dev/null) || cli_restore_rc=$?
+  "${BACKUP_DIR}/restore-060.tar" 2>/dev/null) || cli_restore_rc=$?
 printf '%s\n' "$cli_restore_out" > "${restore_backups}/restore.json"
 cli_restore_parse=0
 python3 - "${restore_backups}/restore.json" <<'PY' || cli_restore_parse=$?
@@ -7129,7 +7168,7 @@ exist_err=$(
   VCL_RESTORE_REALITY_PUBLIC="cli-pub" \
   VCL_RESTORE_REALITY_SHORT_ID="cafebabecafebabe" \
   VCL_RESTORE_CLASH_SECRET="cli-clash" \
-    "${restore_cli_root}/bin/vincula" "${BACKUP_DIR}/restore-src.tar" 2>&1
+    "${restore_cli_root}/bin/vincula" "${BACKUP_DIR}/restore-060.tar" 2>&1
 ) || exist_rc=$?
 if (( exist_rc != 0 )) && [[ "$exist_err" == *"Refusing to overwrite an existing Vincula install."* ]] \
    && [[ "$(cat "${restore_exist}/state.json")" == "$exist_before" ]]; then
@@ -7144,7 +7183,7 @@ replace_node_err=$(
   VCL_BACKUP_ROOT="$restore_backups" \
   VCL_RESTORE_SKIP_HEALTH=1 \
     "${restore_cli_root}/bin/vincula" --replace-node "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" \
-    "${BACKUP_DIR}/restore-src.tar" 2>&1
+    "${BACKUP_DIR}/restore-060.tar" 2>&1
 ) || replace_node_rc=$?
 if (( replace_node_rc != 0 )) \
   && [[ "$replace_node_err" == *"Restore is fresh-node only; --replace-node is not supported."* ]]; then
@@ -7159,7 +7198,7 @@ unknown_output_err=$(
   VCL_BACKUP_ROOT="$restore_backups" \
   VCL_RESTORE_SKIP_HEALTH=1 \
     "${restore_cli_root}/bin/vincula" --output /tmp/x \
-    "${BACKUP_DIR}/restore-src.tar" 2>&1
+    "${BACKUP_DIR}/restore-060.tar" 2>&1
 ) || unknown_output_rc=$?
 if (( unknown_output_rc != 0 )) \
   && [[ "$unknown_output_err" == *"Unknown restore argument: --output"* ]]; then
@@ -7185,7 +7224,7 @@ rt_restore_out=$(
   VCL_RESTORE_CLASH_SECRET="cli-clash" \
     "${restore_cli_root}/bin/vincula" --json \
     --reissue-output "${restore_backups}/rt-reissue.csv" \
-    "${BACKUP_DIR}/restore-src.tar" 2>/dev/null
+    "${BACKUP_DIR}/restore-060.tar" 2>/dev/null
 ) || rt_restore_rc=$?
 if (( rt_restore_rc == 0 )) \
   && [[ -f "${restore_rt}/VERSION" ]] \
@@ -7211,7 +7250,7 @@ json_once_out=$(
   VCL_RESTORE_REALITY_SHORT_ID="cafebabecafebabe" \
   VCL_RESTORE_CLASH_SECRET="cli-clash" \
     "${restore_cli_root}/bin/vincula" --json --reissue-output "${restore_backups}/json-once.csv" \
-    "${BACKUP_DIR}/restore-src.tar" 2>/dev/null
+    "${BACKUP_DIR}/restore-060.tar" 2>/dev/null
 ) || json_once_rc=$?
 json_once_count=$(printf '%s\n' "$json_once_out" | python3 -c 'import json,sys; raw=sys.stdin.read(); n=raw.count("\"ok\""); print(n)')
 if (( json_once_rc == 0 )) && [[ "$json_once_count" == "1" ]] \
@@ -7502,7 +7541,7 @@ printf '%s\n' '{"sing_enabled":1,"sing_active":1,"acct_enabled":1,"acct_active":
   > "${restore_cli_root}/health-sys/state.json"
 health_before=$(cat "${restore_health}/state.json")
 health_cfg_before=$(cat "${restore_health}/sing-box-config.json")
-health_src_hash=$(sha256sum "${BACKUP_DIR}/restore-src.tar" | awk '{print $1}')
+health_src_hash=$(sha256sum "${BACKUP_DIR}/restore-060.tar" | awk '{print $1}')
 health_rc=0
 health_err=$(
   VCL_STATE_DIR="$restore_health" \
@@ -7517,9 +7556,9 @@ health_err=$(
   VCL_RESTORE_REALITY_SHORT_ID="cafebabecafebabe" \
   VCL_RESTORE_CLASH_SECRET="cli-clash" \
     "${restore_cli_root}/bin/vincula" --reissue-output "${restore_cli_root}/health-backups/health-reissue.csv" \
-      "${BACKUP_DIR}/restore-src.tar" 2>&1
+      "${BACKUP_DIR}/restore-060.tar" 2>&1
 ) || health_rc=$?
-health_src_hash_after=$(sha256sum "${BACKUP_DIR}/restore-src.tar" | awk '{print $1}')
+health_src_hash_after=$(sha256sum "${BACKUP_DIR}/restore-060.tar" | awk '{print $1}')
 health_csv_gone=0
 [[ ! -e "${restore_cli_root}/health-backups/health-reissue.csv" ]] && health_csv_gone=1
 health_cfg_now=$(cat "${restore_health}/sing-box-config.json" 2>/dev/null || true)
@@ -7550,7 +7589,7 @@ health_ok_out=$(
   VCL_RESTORE_REALITY_PUBLIC="cli-pub" \
   VCL_RESTORE_REALITY_SHORT_ID="cafebabecafebabe" \
   VCL_RESTORE_CLASH_SECRET="cli-clash" \
-    "${restore_cli_root}/bin/vincula" --json "${BACKUP_DIR}/restore-src.tar" 2>/dev/null
+    "${restore_cli_root}/bin/vincula" --json "${BACKUP_DIR}/restore-060.tar" 2>/dev/null
 ) || health_ok_rc=$?
 if (( health_ok_rc == 0 )) && [[ -f "${restore_health}/VERSION" ]] \
    && [[ "$health_ok_out" == *'"ok": true'* || "$health_ok_out" == *'"ok":true'* ]]; then
@@ -7576,7 +7615,7 @@ health_json_out=$(
   VCL_RESTORE_REALITY_SHORT_ID="cafebabecafebabe" \
   VCL_RESTORE_CLASH_SECRET="cli-clash" \
     "${restore_cli_root}/bin/vincula" --json --reissue-output "${restore_cli_root}/health-backups/health-json.csv" \
-      "${BACKUP_DIR}/restore-src.tar" 2>/dev/null
+      "${BACKUP_DIR}/restore-060.tar" 2>/dev/null
 ) || health_json_rc=$?
 health_json_oktrue=$(printf '%s\n' "$health_json_out" | grep -c '"ok": true\|"ok":true' || true)
 health_json_okfalse=$(printf '%s\n' "$health_json_out" | grep -c '"ok": false\|"ok":false' || true)
@@ -7621,7 +7660,7 @@ acct_fail_out=$(
   VCL_RESTORE_REALITY_SHORT_ID="cafebabecafebabe" \
   VCL_RESTORE_CLASH_SECRET="cli-clash" \
     "${restore_cli_root}/bin/vincula" --json --reissue-output "${restore_cli_root}/health-backups/acct-fail.csv" \
-      "${BACKUP_DIR}/restore-src.tar" 2>/dev/null
+      "${BACKUP_DIR}/restore-060.tar" 2>/dev/null
 ) || acct_fail_rc=$?
 if (( acct_fail_rc != 0 )) \
    && [[ ! -f "${acct_fail_dest}/VERSION" ]] \
@@ -7651,7 +7690,7 @@ prod_ok_out=$(
   VCL_RESTORE_REALITY_SHORT_ID="cafebabecafebabe" \
   VCL_RESTORE_CLASH_SECRET="cli-clash" \
     "${restore_cli_root}/bin/vincula" --json --reissue-output "${restore_cli_root}/health-backups/prod-ok.csv" \
-      "${BACKUP_DIR}/restore-src.tar" 2>/dev/null
+      "${BACKUP_DIR}/restore-060.tar" 2>/dev/null
 ) || prod_ok_rc=$?
 prod_ok_count=$(printf '%s\n' "$prod_ok_out" | grep -c '"ok": true\|"ok":true' || true)
 if (( prod_ok_rc == 0 )) && (( prod_ok_count == 1 )) \
@@ -7681,7 +7720,7 @@ ver_rb_out=$(
   VCL_RESTORE_REALITY_SHORT_ID="cafebabecafebabe" \
   VCL_RESTORE_CLASH_SECRET="cli-clash" \
     "${restore_cli_root}/bin/vincula" --json --reissue-output "${restore_cli_root}/health-backups/ver-rb.csv" \
-      "${BACKUP_DIR}/restore-src.tar" 2>/dev/null
+      "${BACKUP_DIR}/restore-060.tar" 2>/dev/null
 ) || ver_rb_rc=$?
 if (( ver_rb_rc != 0 )) \
    && [[ ! -f "${ver_rb_dest}/VERSION" ]] \
@@ -8437,7 +8476,7 @@ if [[ -n "${restore_cli_root:-}" && -x "${restore_cli_root}/bin/vincula" ]]; the
     restore_busy_err=$(
       VCL_LOCK_TIMEOUT=0 cli_restore --json \
         --reissue-output "${restore_backups}/lock-busy-reissue.csv" \
-        "${BACKUP_DIR}/restore-src.tar" 2>&1
+        "${BACKUP_DIR}/restore-060.tar" 2>&1
     ) || restore_busy_rc=$?
     if (( restore_busy_rc == 4 )) && [[ "$restore_busy_err" == *busy* ]] \
       && [[ "$restore_busy_err" == *"another vincula operation in progress"* ]]; then

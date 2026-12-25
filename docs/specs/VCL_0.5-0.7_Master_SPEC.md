@@ -1,12 +1,12 @@
 # VCL 0.5.x–0.7.x Master Development SPEC
 
-> 状态：Draft / Planning Baseline
+> 2026-12-24 修订。0.5.5 已完成 H05。0.6.0 起建立第二代长期维护基线，H06 尚未签署。
 
 > 适用范围：VCL 0.5.x、0.6.x、0.7.x
 
-> 前置基线：Controller 0.4.5；新 provision payload 为 Node 0.3.2；Controller 0.4.5 最低兼容 Node 0.3.1
+> 当前阶段以 [0.6.x 第二代长期维护规格](V0.6.x_SPEC.md) 和 [0.6.0 实现规格](V0.6.0_Spec.md) 为准。第 7 章与早期版本约束仅对应第一代。
 
-> 目标：从“VPS Fleet Manager”演进为“集中控制、可观测、可声明、可编程数据平面”的专用 SDN Controller
+> 近期目标是让管理员集中维护代理服务，同事保留原客户端配置，逐用户访问策略可验证、可撤销。路径编排留待 H06 后。
 
 ---
 
@@ -142,7 +142,7 @@ Node 必须逐步成为一个 **boring appliance**：
 
 # 4. 兼容性与版本契约
 
-## 4.1 基线
+## 4.1 第一代历史基线
 
 0.4.5 基线：
 
@@ -160,9 +160,9 @@ Node 必须逐步成为一个 **boring appliance**：
 
 ### Controller 0.6.x
 
-- 最低受支持基线为 Node 0.5.5，按能力提供只读观测和受支持的升级路径。
-- Desired State / Reconciliation mutation 要求目标 Node 宣告对应 0.6 capability。
-- 更早 Node 通过单独的迁入或恢复流程处理。升级须经显式计划与批准。
+- 从空白 VPS 和新 Workspace 建立 0.6.0。0.5.5 及更早版本只作为历史证据、隔离归档和拒写负例，不承担运行时、原地升级或旧 URI 兼容承诺。
+- 新 Controller 支持同代已交付节点的既有管理能力与显式分步升级。以验证矩阵、能力、协议和数据结构共同判定。无法执行的强制需求必须明确拒绝，不能静默忽略。未知组合禁止写入。
+- 单独升级或回退 Controller 不得改变节点。保护 Workspace、审批、撤销记录、计量和游标。原客户端样本从 0.6.0 起纳入每次回归。详见[支持矩阵与连续性判据](V0.6.x_SPEC.md#continuity-06)。
 
 ### Controller 0.7.x
 
@@ -181,7 +181,9 @@ Node 必须逐步成为一个 **boring appliance**：
 - user_id / credential_id；
 - accounting history；
 - 原有 URI 的连接语义；
-- 当前有效 desired / runtime state（除非 SPEC 明确包含迁移）。
+- 当前有效授权、策略、运行状态及历史归属。数据格式迁移不得削弱授权或复活已撤销凭据。
+
+第二代常规升级必须保留原客户端配置的实际可用性。SNI、端口与服务地址变更作为独立的 R-03 操作审批。新装默认值仅在新建入口时解析。
 
 ---
 
@@ -241,11 +243,11 @@ Workspace 中的 authoritative declaration。
 
 ## 5.6 Policy
 
-用于 QoS、Egress 及未来 automation，不能直接等同于命令。
+0.6.x 以版本化访问规则约束用户和节点部署。限速与外部出口分开评审。
 
 ## 5.7 Egress
 
-逻辑出口资源。0.6.3 首批支持 `direct`、`socks5`。
+逻辑出口资源。0.6.x 使用节点直出，逐用户外部出口延期。未支持的绑定必须明确拒绝。
 
 ## 5.8 Path
 
@@ -466,7 +468,7 @@ vcl-fleet node upgrade apply NODE
 - data plane 断流预算 **≤3s**（Live 测量）；
 - 升级后 Node 暴露 `capabilities/v1` / `telemetry/v1`。
 
-0.6.4 在此基础上扩展 fleet 级 upgrade plan、maintenance window 与更完整 rollback 状态机。
+0.6.1 将既有单节点流程扩展为受控滚动升级、维护窗口与可恢复操作。
 
 ### 7.1.7 Controller Service Boundary
 
@@ -898,659 +900,34 @@ vcl verify --json
 
 ---
 
-# 8. VCL 0.6.x — Declarative Controller & Reliable Operations
+# 8. VCL 0.6.x — 第二代长期维护
 
-0.6.x 的基线、研究判据与子版本合同见 [0.6.x SPEC](V0.6.x_SPEC.md)。H06 前可用隔离环境研究 0.7.x 传输与切换原型。正式集成以 H06 通过为前置。
+本章规定阶段依赖和不可放宽的行为。[阶段规格](V0.6.x_SPEC.md) 定义产品合同，[实施计划 §5](../plans/VCL_0.5-0.7_Implementation_Plan.md#phase-06) 维护 AC，[H06](../plans/VCL_0.5-0.7_Human_Acceptance.md#h06-06x-declarative-controller) 决定放行。历史设计与延期实验可在 [5b80407 第 8 章](https://github.com/Marz42/vcl/blob/5b804077368e8d581127a2058b2cd718aaad6fa1/docs/specs/VCL_0.5-0.7_Master_SPEC.md) 查阅。
 
-## 8.0 版本目标
+## 8.1 0.6.0 新装与可信变更
 
-0.6.x 建立：
+- [子规格](V0.6.0_Spec.md) 冻结第二代身份、受限 SSH、批量观测、工作区、恢复协议及新装 SNI。管理员发布给同事的第一份配置成为后续升级样本。
+- 全局用户、节点部署和凭据分别识别。单个部署的操作不能改变其他部署。计划必须列明作用范围、会话影响、代次、期限和后置条件。`NOOP` 需要完整一致的观测证据。
+- 持锁复核后暂存并校验完整配置。激活、失联和掉电均可恢复。服务启动、真实代理及必要业务验证通过才更新 LKG。凭据撤销在恢复后仍有效。未知结果保留恢复记录。
+- 所有运行时写操作由显式批准触发。Controller、观测和计量失效时继续执行已提交的代理及策略。
 
-```text
-Desired State
-      ↓
-Observed State
-      ↓
-Diff
-      ↓
-Plan
-      ↓
-Apply
-      ↓
-Verify
-      ↓
-Rollback / Commit
-```
+## 8.2 0.6.1 Controller 和 Node 独立维护
 
-这是 VCL 从 imperative Fleet Manager 转为 declarative Controller 的分水岭。
+先验证 Controller 迁移及回退，再用一台节点试升。计划绑定目标、包摘要、支持矩阵、硬件与磁盘前提、备份、窗口、停机预算和恢复方法。通过真实代理验证后逐台推进。失败停止扩散，记录各节点独立结果。普通升级不更换客户端参数。计划性维护仅抑制已知范围内的提醒。
 
-## 8.0 Non-Goals
+日常 operator 只使用固定操作及受限 dispatcher，禁止 PTY、转发、任意 shell 与权限回退。observer、operator、安装和灾备权限分别验证。维护不依赖新增公网管理入口。
 
-- unattended closed-loop remediation；
-- 自动动态路由；
-- node-to-node transit；
-- 3+ hop；
-- generic arbitrary shell；
-- 背景自动系统升级；
-- 自动 fallback 到 direct；
-- distributed controller。
+## 8.3 0.6.2 用户访问策略
 
----
+用户组、用户和部署引用版本化规则。显式拒绝优先，允许动作仍受授权、默认动作与计量约束。必须证明双用户、双节点的策略隔离，独立记录拒绝命中。可控目标与 Steam 真实使用分别验收。用运行中的策略版本、请求结果和流量归属共同判断生效。
 
-## 8.1 VCL 0.6.0 — Desired State & Reconciliation
+## 8.4 0.6.3 用量与告警
 
-### 8.1.1 Desired State Model
+独立呈现活动连接、实时速率和已入账历史，标示缺测和延迟。预算超限仅作通知。保留异常原始事实、确认、限时静默、去重与恢复，投递失败不得干扰观测和转发。
 
-Workspace 正式成为 authoritative desired state。
+## 8.5 0.6.4 长期运行
 
-首批资源：
-
-```text
-Node
-User
-Deployment
-Policy [可先定义 schema]
-Egress [可先定义 schema]
-```
-
-示例：
-
-```yaml
-users:
-  alice:
-    enabled: true
-    nodes:
-      - lax-01
-```
-
-### 8.1.2 Desired vs Observed Diff
-
-统一结果：
-
-```text
-MATCH
-DRIFT
-MISSING
-EXTRA
-DEGRADED
-UNKNOWN
-```
-
-### 8.1.3 Reconciliation Engine
-
-0.6.0 默认 `plan-only`：
-
-```text
-Desired → Observed → Diff → Plan
-```
-
-不得首次上线即 unattended apply。
-
-### 8.1.4 Operation Model
-
-所有 mutation 必须使用统一 Operation contract：
-
-- operation_id；
-- type；
-- target；
-- precondition；
-- proposed changes；
-- risk；
-- postcondition；
-- rollback；
-- result。
-
-### 8.1.5 PLAN_STALE
-
-Apply 前必须重新检查 precondition。
-
-状态变化时：
-
-```text
-PLAN_STALE
-```
-
-拒绝使用旧 plan 修改 Node。
-
-### 8.1.6 Idempotency
-
-若 desired 已满足：
-
-```text
-NOOP
-```
-
-禁止重复写 config / restart service。
-
-### 8.1.7 Node Config Transaction & LKG
-
-必须实现逻辑状态：
-
-```text
-staged
-current
-previous (LKG)
-```
-
-mutation：
-
-```text
-generate
-→ validate schema
-→ sing-box check
-→ stage
-→ atomic activate
-→ health gate
-→ commit
-```
-
-失败：
-
-```text
-restore LKG
-→ restart/reload if required
-→ verify previous state
-```
-
-### 8.1.8 0.6.0 门禁
-
-**G1**
-- desired schema migration；
-- diff matrix；
-- NOOP；
-- PLAN_STALE；
-- operation serialization；
-- rollback state machine。
-
-**G2**
-- 连续 reconcile 产生 NOOP；
-- plan 后人工改 Node → apply 返回 PLAN_STALE；
-- activation 中途 kill process → 重启后状态可恢复；
-- config write 原子性验证。
-
-**G3**
-- plan/journal 无 secret；
-- read-only reconcile plan 不 mutation；
-- LKG 权限正确。
-
-**G4 Live**
-1. User MISSING → plan → approve → apply → verify；
-2. DRIFT → plan；
-3. PLAN_STALE live；
-4. 故意 staged invalid sing-box config → zero activation；
-5. activation health fail → LKG rollback；
-6. Controller loss 不改变当前状态。
-
-**G5**
-- 生产样本上至少完成一轮 desired migration + no-op reconcile；
-- 无 identity/URI/accounting regression。
-
----
-
-## 8.2 VCL 0.6.1 — Alerting & Incident Operations
-
-### 8.2.1 Finding Lifecycle
-
-Finding 保持 `ACTIVE` / `RESOLVED` 生命周期。`ACKNOWLEDGED` 和 `SUPPRESSED` 记录处置与通知状态，可与仍活跃的故障同时显示。投递状态独立跟踪。
-
-### 8.2.2 Alert Engine
-
-实现：
-
-- debounce；
-- deduplication；
-- grouping；
-- cooldown；
-- severity；
-- recovery notification。
-
-示例：
-
-```text
-1 failed probe → SUSPECT
-3 consecutive failures / threshold duration → ALERT
-2 successful probes → RESOLVED
-```
-
-### 8.2.3 Notification Adapter
-
-至少一个生产可用 adapter；架构预留：
-
-- Telegram；
-- Email；
-- Webhook。
-
-Notification credential 必须 secret-ref 化。
-
-### 8.2.4 Maintenance Window
-
-支持：
-
-- planned restart；
-- planned reboot；
-- planned upgrade；
-- node / fleet scoped window。
-
-窗口内相关通知可标为 `SUPPRESSED`，原始观测和 Finding 状态继续记录。
-
-### 8.2.5 Acknowledge / Silence
-
-管理员可以：
-
-- acknowledge finding；
-- silence node；
-- silence finding type；
-- 设置有限时长。
-
-所有操作进入 operation journal。
-
-### 8.2.6 0.6.1 门禁
-
-**G1**
-- debounce/dedupe/group/cooldown；
-- state lifecycle；
-- notification adapter retry；
-- secret redaction。
-
-**G2**
-- flap injection；
-- 100 repeated same Finding 不产生 100 条独立通知；
-- maintenance window suppression；
-- Controller restart 后 alert state 可恢复。
-
-**G3**
-- notification token/password 不进入 journal；
-- webhook 不允许注入任意本地 shell；
-- acknowledge/silence 权限明确。
-
-**G4 Live**
-1. 真实 Node outage → 单一聚合告警；
-2. 恢复 → RESOLVED；
-3. maintenance window 中 planned reboot 不产生事故告警；
-4. 非 planned outage 仍能告警；
-5. 通知渠道失败不会影响 monitor/data plane。
-
-**G5**
-- 24h soak 无 alert storm；
-- Notification adapter 故障不造成队列无界增长。
-
----
-
-## 8.3 VCL 0.6.2 — Traffic Policy & QoS
-
-Traffic Policy v0.1 为 H06 必需项，使用版本化规则组、逐用户绑定、确定性 allow/reject 编译和脱敏命中证据。拒绝规则优先于 Egress 选择。以下 QoS 要求适用于纳入候选的 Tier 2。研究无法证明用户隔离时，关闭该 capability，在候选冻结前记录延期和重开条件，H06 仍可验收 Tier 1 与其他必需范围。
-
-### 8.3.1 Policy Resource
-
-示例：
-
-```yaml
-policies:
-  standard:
-    bandwidth: 20mbps
-    max_connections: 300
-```
-
-Policy 是 desired state，不是临时 shell command。
-
-### 8.3.2 Enforcement Backend Research Gate
-
-在冻结实现前必须完成短期 spike：
-
-- sing-box 原生能力；
-- tc / nftables 等 Linux enforcement；
-- per-user identity 如何映射到 enforcement；
-- TCP/UDP 行为；
-- rollback；
-- CPU/内存开销；
-- 与 accountd/route 的耦合。
-
-没有可证明的 per-user isolation，不得宣布 QoS production-ready。
-
-### 8.3.3 User → Policy Binding
-
-```yaml
-users:
-  alice:
-    policy: standard
-```
-
-### 8.3.4 Per-user Rate Limit
-
-第一版只要求稳定、可验证的 per-user rate limit。
-
-不做复杂 HTB hierarchy / global scheduler，除非 enforcement backend 必须。
-
-### 8.3.5 Connection Guard
-
-至少支持语义：
-
-- soft warning threshold；
-- hard guard（backend 可行时）。
-
-目标是防止单用户 FD / connection exhaustion 拖死整个 Node。
-
-### 8.3.6 Finding → Recommendation
-
-0.5 的 anomaly Finding 可生成：
-
-```text
-Recommended Action:
-limit user alice to 20Mbps for 30m
-```
-
-0.6.2 允许：
-
-```text
-mode = recommend
-mode = approve
-```
-
-禁止默认 `automatic`。
-
-### 8.3.7 0.6.2 门禁
-
-**Research Gate**
-- enforcement backend benchmark / security review 完成；
-- rollback 机制明确。
-
-**G1**
-- policy schema；
-- user binding；
-- idempotent apply；
-- rate accounting tests。
-
-**G2**
-- Alice limit 不影响 Bob；
-- policy remove 后恢复 baseline；
-- service restart 后 policy 状态符合 desired；
-- no-op reconcile 不重复重建规则。
-
-**G3**
-- 不需要新增公网端口；
-- rule ownership 明确，只删除 VCL-owned rules；
-- Node 重启后 fail-static 行为定义清楚。
-
-**G4 Live**
-1. 单用户限速实测；
-2. 第二用户吞吐不受明显影响；
-3. UDP 行为验证；
-4. policy apply/rollback；
-5. 异常流量 Finding → recommendation → 人工 approve → apply。
-
-**G5**
-- 持续限速 soak 无资源泄漏；
-- 不出现全节点误限速。
-
----
-
-## 8.4 VCL 0.6.3 — Egress Resource & Per-user Egress Binding
-
-### 8.4.1 Egress Resource
-
-禁止将 SOCKS 直接硬编码为 `user.socks_url`。
-
-新增：
-
-```text
-Egress
-```
-
-首批类型：
-
-```text
-direct
-socks5
-```
-
-### 8.4.2 SOCKS5 Egress
-
-示例：
-
-```yaml
-egresses:
-  west-socks:
-    type: socks5
-    server: socks.example:1080
-    credential_ref: secret:egress/west-socks
-```
-
-支持：
-
-- no-auth；
-- username/password（如当前实际场景需要）。
-
-Secret 不得存入普通 Workspace 明文。
-
-### 8.4.3 User → Egress Binding
-
-```yaml
-users:
-  alice:
-    egress: west-socks
-  bob:
-    egress: direct
-```
-
-Node 编译为：
-
-```text
-auth_user alice → socks outbound
-auth_user bob   → direct
-```
-
-### 8.4.4 Egress Health Probe
-
-至少检测：
-
-- TCP reachability；
-- SOCKS auth；
-- CONNECT success；
-- effective egress IP；
-- latency / TTFB（bounded）。
-
-### 8.4.5 Failure Semantics
-
-默认：
-
-```text
-configured egress failed → user request fails
-```
-
-MUST NOT：
-
-```text
-SOCKS failed → silently direct
-```
-
-未来 fallback 必须成为显式 Policy。
-
-### 8.4.6 DNS Semantics
-
-必须定义并验证：
-
-- local resolve vs remote resolve；
-- SOCKS5 / SOCKS5h 等价语义；
-- domain route matching；
-- DNS leak；
-- CDN locality。
-
-### 8.4.7 UDP / QUIC Semantics
-
-首版实机必需能力为 TCP/HTTPS、约定的 DNS 行为和出口隔离。其他协议逐项实测，支持范围按 capability 与提供方矩阵声明。
-
-必须明确：
-
-- SOCKS UDP 是否支持；
-- 不支持时如何报错；
-- QUIC/HTTP3 是否工作；
-- 禁止静默协议降级导致不可解释行为。
-
-### 8.4.8 Performance Validation
-
-使用固定 A/B/C 测试：
-
-```text
-A Client → LAX VLESS → direct
-B Client local dialer-proxy → LAX VLESS → SOCKS5
-C Client → LAX VLESS → VPS-side SOCKS5 → target
-```
-
-记录：
-
-- Clash/Mihomo latency：10 次 min/median/max；
-- HTTPS cold TTFB：10 次 median；
-- total request time；
-- throughput：3 次；
-- Client→LAX RTT；
-- LAX→SOCKS RTT。
-
-不设 topology-independent 的硬性性能提升比例，但 C 不得出现无法解释的额外巨大 overhead。
-
-### 8.4.9 0.6.3 门禁
-
-**G1**
-- Egress schema；
-- direct/socks compile；
-- auth_user binding；
-- secret ref；
-- invalid credential / timeout / DNS / UDP fixtures。
-
-**G2**
-- Alice SOCKS、Bob direct；
-- egress add/remove/update idempotent；
-- config rollback；
-- UI/CLI effective egress 一致。
-
-**G3**
-- SOCKS password 不进 argv/log/journal；
-- fail-closed；
-- no public management listener；
-- no silent direct fallback。
-
-**G4 Live**
-1. LAX VPS + US-West SOCKS A/B/C benchmark；
-2. Alice effective egress IP = SOCKS IP；
-3. Bob effective egress IP = VPS IP；
-4. SOCKS credential 错误 → Alice fail closed、Bob 不受影响；
-5. SOCKS server down → Finding/health 可见；
-6. DNS leak test；
-7. UDP/QUIC 行为有明确结果。
-
-**G5**
-- 真实用户测试中无 cross-user routing；
-- SOCKS failure 不影响 direct 用户；
-- 性能结果进入 evidence。
-
----
-
-## 8.5 VCL 0.6.4 — Controlled Maintenance
-
-> **注：** 单节点 typed upgrade（plan/apply、0.3.1+ → 当前 Node 固件、断流 ≤3s）已在 **0.5.0** 交付（Master §7.1.6）。本节扩展 fleet 级编排、maintenance window 与更完整 rollback。
-
-### 8.5.1 Upgrade Plan
-
-新增 typed workflow：
-
-```bash
-vcl-fleet upgrade plan NODE
-```
-
-输出：
-
-- current/target version；
-- compatibility；
-- preconditions；
-- backup requirement；
-- expected downtime；
-- rollback plan。
-
-### 8.5.2 Upgrade Apply
-
-流程：
-
-```text
-preflight
-→ backup
-→ stage
-→ apply
-→ service health gate
-→ proxy probe
-→ commit
-```
-
-### 8.5.3 Upgrade Rollback
-
-失败必须：
-
-- 恢复 previous runtime/config；
-- 恢复 service state；
-- verify；
-- 记录 PARTIAL / ROLLED_BACK；
-- 不宣称跨节点 distributed rollback。
-
-### 8.5.4 Typed Maintenance Operations
-
-首批只允许：
-
-```text
-restart sing-box
-restart accountd
-reboot node
-cleanup VCL-owned data
-```
-
-禁止 generic `exec NODE shell`。
-
-### 8.5.5 Restricted Management SSH
-
-逐步支持：
-
-- no-pty；
-- no-agent-forwarding；
-- no-port-forwarding；
-- forced-command / typed dispatcher；
-- observer/operator/admin capability separation。
-
-目标：
-
-```text
-SSH = authenticated transport
-VCL protocol = management API
-```
-
-而不是开放通用远程 shell 给 Controller 日常使用。
-
-### 8.5.6 0.6.4 门禁
-
-**G1**
-- upgrade plan/apply/rollback state machine；
-- interrupted upgrade；
-- typed operation allowlist；
-- cleanup ownership tests。
-
-**G2**
-- broken target artifact → zero apply；
-- post-upgrade health fail → rollback；
-- Controller crash mid-upgrade → 可恢复/明确 PARTIAL；
-- no arbitrary command path。
-
-**G3**
-- management SSH restrictions；
-- artifact signature/digest；
-- backup secret handling；
-- cleanup 不删除非 VCL-owned data。
-
-**G4 Live**
-1. Node 0.6.x minor upgrade；
-2. 故意 health-gate fail → rollback；
-3. planned reboot + maintenance window；
-4. restricted operator credential 不能执行任意 shell；
-5. proxy URI/identity/accounting 保持。
-
-**G5**
-- 0.6.x RC 完成真实维护操作；
-- 无不可恢复配置损坏。
+归档经隔离恢复和对账后方可修剪。清理仅作用于已核实归属的资源，保留备份与恢复入口。验证大库、异常退出、容量不足、只读 Doctor 及固定候选连续运行。逐用户 SOCKS5、硬限速及自动停号均延期，不进入 H06。重启研究的条件见阶段规格 §8。
 
 ---
 
@@ -2293,7 +1670,7 @@ Controller version × Node version × Capability
 - atomic activation；
 - upgrade preflight/rollback；
 - restricted management SSH；
-- QoS/resource guards；
+- 用户访问策略、预算提示与可恢复维护。
 - signed/digested release manifest 可逐步增强。
 
 ## 12.3 0.7 — Programmable Appliance
@@ -2393,15 +1770,17 @@ Rollback
   ↓
 0.5.3  Inspect & Drift
   ↓
-0.6.0  Desired State & Reconciliation
+0.5.5  H05 已签署，第一代结束
   ↓
-0.6.1  Alerting & Incident Operations
+0.6.0  第二代长期维护基线
   ↓
-0.6.2  QoS & User Policy
+0.6.1  兼容升级与故障处置
   ↓
-0.6.3  Egress Resource & Per-user Egress Binding
+0.6.2  逐用户访问策略
   ↓
-0.6.4  Controlled Maintenance
+0.6.3  用量与告警
+  ↓
+0.6.4  长期运行与 H06
   ↓
 0.7.0  Node Roles & Transit Identity
   ↓
@@ -2436,20 +1815,7 @@ What changed and when?
 
 ## 16.2 0.6.x 完成时
 
-VCL 必须能够可靠回答并执行：
-
-```text
-What should the fleet look like?
-How does observed state differ?
-What exact change is proposed?
-Is the plan still valid?
-Can it be applied safely?
-Did it work?
-Can it roll back?
-Which user policy / egress should apply?
-```
-
-并具备稳定 alerting、Traffic Policy v0.1、per-user Egress 和 typed maintenance。逐用户 QoS 须有研究及范围记录，纳入时验证实际隔离与回滚。
+管理员能够解释并验证每项变更的目标、受影响用户、实际结果和回退状态。原客户端在升级后继续工作，单节点失败不会扩散。已批准的用户策略在重启、控制器离线和维护后持续生效。完成用量提醒、大库恢复、固定候选至少 24h 运行及 H06 人工签署。
 
 ## 16.3 0.7.x 完成时
 
@@ -2530,11 +1896,12 @@ No distributed authority.
 | 0.5.1 | 30s monitoring 稳定；health state 正确；Controller/accountd 故障不影响 data plane |
 | 0.5.2 | audit stall/gap 可见；Finding 可解释；异常检测不产生 mutation |
 | 0.5.3 | inspect/verify read-only；listener/config/integrity drift 可识别 |
-| 0.6.0 | Desired/Observed/Reconcile；NOOP；PLAN_STALE；LKG rollback |
-| 0.6.1 | alert lifecycle；无 alert storm；maintenance window 正确 |
-| 0.6.2 | Traffic Policy 逐用户隔离与命中证据；QoS 通过研究并验证隔离或记录延期 |
-| 0.6.3 | per-user Egress；SOCKS fail-closed；DNS/UDP 明确；VPS-side SOCKS Live benchmark |
-| 0.6.4 | typed maintenance；upgrade health gate；rollback；restricted management path |
+| 0.5.5 | 第一代 H05 收口、schema 5、实机升级与恢复 |
+| 0.6.0 | 第二代新装、SSH、作用域、SNI、事务恢复、客户端基准样本 |
+| 0.6.1 | Controller 独立恢复、混合版本、逐台升级与原客户端验证 |
+| 0.6.2 | 用户组、访问策略、Steam、命中与计量隔离 |
+| 0.6.3 | 预算、故障去抖、静默与恢复通知 |
+| 0.6.4 | 大库归档恢复、受控清理、Doctor、24h 与 H06 |
 | 0.7.0 | Node roles/credential/ACL；unauthorized transit 必须拒绝 |
 | 0.7.1 | static 2-hop；transport ADR；协议与 MTU/DNS 行为符合冻结范围；Controller offline 继续运行 |
 | 0.7.2 | Link/Path health；bounded probes；无 gossip/full-mesh storm |

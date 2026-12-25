@@ -228,23 +228,23 @@ class M0SshObserverTests(unittest.TestCase):
             "observe_ssh_user": "vincula-observer",
         }
         host_stub = mock.Mock()
-        host_stub.NODE_PAYLOAD_VERSION = "0.5.5"
+        host_stub.NODE_PAYLOAD_VERSION = "0.6.0"
         host_stub.has_bound_observe_credential.return_value = True
         host_stub.sync_node_observer.return_value = {"ok": True}
         host_stub.node_identity_file_for_class.return_value = None
         host_stub.ssh_run.return_value = subprocess.CompletedProcess(["ssh"], 0, "", "")
         host_stub.observation_ssh_json.side_effect = [
             # run_upgrade_plan (admin identity)
-            ("OK", {"vincula_version": "0.5.3", "node_id": node["node_id"], "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}, ""),
+            ("OK", {"vincula_version": "0.6.0-test", "node_id": node["node_id"], "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}, ""),
             # post verify
             ("OK", {"ok": True}, ""),
             # post capabilities
-            ("OK", {"schema": "capabilities/v1", "node_version": "0.5.5", "capabilities": ["telemetry/v1", "observer-batch/v1"]}, ""),
+            ("OK", {"schema": "capabilities/v1", "node_version": "0.6.0", "capabilities": ["telemetry/v1", "observer-batch/v1"]}, ""),
             # post identity
-            ("OK", {"vincula_version": "0.5.5", "node_id": node["node_id"], "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}, ""),
+            ("OK", {"vincula_version": "0.6.0", "node_id": node["node_id"], "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}, ""),
         ]
         prov_stub = mock.Mock()
-        prov_stub.NODE_PAYLOAD_VERSION = "0.5.5"
+        prov_stub.NODE_PAYLOAD_VERSION = "0.6.0"
         prov_stub._resolve_privilege_mode.return_value = "root"
         prov_stub.resolve_node_payload.return_value = {}
         prov_stub.verify_local_payload.return_value = {"sha256": "a" * 64}
@@ -256,7 +256,8 @@ class M0SshObserverTests(unittest.TestCase):
         host_stub.load_observation_capabilities_module.return_value = caps_mod
         host_stub._load_ssh_transport = None
         self.node_upgrade.bind(host_stub)
-        with mock.patch.object(
+        # Exercise the upgrade implementation on an isolated synthetic version pair.
+        with mock.patch.dict(self.node_upgrade.UPGRADE_ALLOWLIST, {"0.6.0-test": "0.6.0"}), mock.patch.object(
             self.node_upgrade,
             "_prepare_remote",
             return_value={
@@ -299,7 +300,7 @@ class M0SshObserverTests(unittest.TestCase):
         self.assertTrue(doc2["with_inspect"])
         self.assertIn("inspect", doc2["sections"])
 
-    def test_fetch_node_telemetry_uses_single_batch_ssh_call_and_fallback(self) -> None:
+    def test_fetch_node_telemetry_uses_single_batch_ssh_call_without_legacy_retry(self) -> None:
         admin_priv, obs_priv = self._init_workspace()
         self.fleet.bind_identity_file("lax-admin", str(admin_priv))
         self.fleet.bind_identity_file("lax-obs", str(obs_priv))
@@ -325,7 +326,7 @@ class M0SshObserverTests(unittest.TestCase):
                     "rc": 0,
                     "payload": {
                         "schema": "capabilities/v1",
-                        "node_version": "0.5.5",
+                        "node_version": "0.6.0",
                         "capabilities": ["telemetry/v1", "observer-batch/v1"],
                     },
                 },
@@ -369,11 +370,11 @@ class M0SshObserverTests(unittest.TestCase):
         self.assertEqual(fail_res["state"], "AUTH_FAILED")
         self.assertEqual(len(ssh_calls), 1)
 
-        # Fallback to legacy when batch returns UNSUPPORTED
+        # Unknown legacy versions cannot authorize a fallback.
         ssh_calls.clear()
         legacy_responses = {
             ("vcl", "telemetry", "batch", "--json"): (127, "", "Unknown command: batch"),
-            ("vcl", "capabilities", "--json"): (0, json.dumps({"schema": "capabilities/v1", "node_version": "0.5.5", "capabilities": ["telemetry/v1"]}), ""),
+            ("vcl", "capabilities", "--json"): (0, json.dumps({"schema": "capabilities/v1", "node_version": "0.6.0", "capabilities": ["telemetry/v1"]}), ""),
             ("vcl", "telemetry", "snapshot", "--json"): (0, json.dumps(_sample_telemetry_snapshot(node["node_id"], iid)), ""),
             ("vcl", "identity", "--json"): (0, json.dumps({"node_id": node["node_id"], "instance_id": iid}), ""),
         }
@@ -385,8 +386,8 @@ class M0SshObserverTests(unittest.TestCase):
 
         with mock.patch.object(self.fleet, "ssh_run", side_effect=fake_legacy_ssh):
             leg_res = self.fleet.fetch_node_telemetry(node)
-        self.assertEqual(leg_res["state"], "OK", leg_res)
-        self.assertEqual(len(ssh_calls), 4)
+        self.assertEqual(leg_res["state"], "UNSUPPORTED", leg_res)
+        self.assertEqual(len(ssh_calls), 1)
 
     # --- Wiring 3: POSIX ControlMaster/ControlPersist & zero root fallback ---
 
@@ -490,7 +491,7 @@ class M0SshObserverTests(unittest.TestCase):
             cls = kwargs.get("credential_class", "admin")
             seen_cmds.append((cls, tuple(cmd)))
             if cmd[:2] == ["vcl", "identity"]:
-                return "OK", {"node_id": n["node_id"], "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "vincula_version": "0.5.5", "utc_now": "2026-11-21T00:00:00Z"}, ""
+                return "OK", {"node_id": n["node_id"], "instance_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "vincula_version": "0.6.0", "utc_now": "2026-11-21T00:00:00Z"}, ""
             if cmd[:2] == ["vcl", "status"]:
                 return "OK", {"ok": True, "proxy": {"ok": True}, "accounting": {"ok": True}}, ""
             if cmd[:2] == ["vcl", "user"]:

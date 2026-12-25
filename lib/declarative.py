@@ -3,7 +3,7 @@
 
 Implements 0.6.0 F06-02 / AC-6.0-01..06 without piling business logic into
 lib/vincula-fleet.py CLI handlers:
-- Authoritative Desired State model (desired-state/v1, secret-free)
+- Authoritative Desired State model (desired-state/v2, secret-free)
 - Workspace -> Desired State migration with backup and rollback
 - 6-state Desired vs Observed diff (MATCH, DRIFT, MISSING, EXTRA, DEGRADED, UNKNOWN)
 - Deterministic, secret-free plan-only reconciliation (with NOOP fast path)
@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -31,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-DESIRED_SCHEMA = "desired-state/v1"
+DESIRED_SCHEMA = "desired-state/v2"
 OPERATION_SCHEMA = "operation/v1"
 
 STATE_MATCH = "MATCH"
@@ -50,6 +51,10 @@ DIFF_STATES = (
 )
 
 DEFAULT_FRESH_TTL_SECONDS = 600.0
+APPROVAL_TTL_SECONDS = 600
+CONFIRMATION_TIMEOUT_SECONDS = 120
+SUPPORTED_NODE_VERSION = "0.6.0"
+SUPPORTED_BUILD_ID = "0.6.0-dev.1"
 CAP_DECLARATIVE_APPLY = "declarative-apply/v1"
 CAP_RECONFIGURE = "reconfigure/v1"
 
@@ -150,7 +155,8 @@ def _validate_sni(sni: Any) -> Optional[str]:
     val = sni.strip()
     if not val or len(val) > 253 or any(c.isspace() or c in "\"'\\/?#@[]" for c in val):
         raise ValueError(f"invalid reality_server_name: {sni!r}")
-    if not HOSTNAME_RE.fullmatch(val):
+    if (val != sni or not HOSTNAME_RE.fullmatch(val) or val.split(".")[-1].isdigit()
+            or val.lower() == "www.microsoft.com"):
         raise ValueError(f"invalid reality_server_name hostname: {val!r}")
     return val
 
@@ -179,50 +185,32 @@ def _validate_tag(tag: Any) -> str:
     return tag
 
 
+def _only_fields(obj: dict, allowed: set[str], context: str) -> None:
+    unknown = set(obj) - allowed
+    if unknown:
+        raise ValueError(f"UNSUPPORTED {context} fields: {', '.join(sorted(unknown))}")
+
+
 def validate_desired_state(
     data: Any,
     *,
     nodes: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Validate and normalize desired-state/v1 without allowing secret fields."""
+    """Validate and normalize desired-state/v2 without allowing secret fields."""
     if not isinstance(data, dict):
         raise ValueError("desired state must be a JSON object")
     assert_secret_free(data, path="desired")
     if data.get("schema") != DESIRED_SCHEMA:
         raise ValueError(f"unsupported desired schema: {data.get('schema')!r}")
 
-    raw_policies = data.get("policies", [])
-    if not isinstance(raw_policies, list):
-        raise ValueError("desired.policies must be a list")
-    policies: list[dict[str, Any]] = []
-    policy_names: set[str] = set()
-    for p in raw_policies:
-        if not isinstance(p, dict) or not isinstance(p.get("name"), str) or not TAG_RE.fullmatch(p["name"]):
-            raise ValueError("desired.policies item must have valid name")
-        if p["name"] in policy_names:
-            raise ValueError(f"duplicate policy name: {p['name']}")
-        policy_names.add(p["name"])
-        policies.append(dict(p))
+    _only_fields(data, {"schema", "users", "policies", "egresses", "deployments", "migrated_at"}, "desired")
+    if data.get("policies", []) != []:
+        raise ValueError("UNSUPPORTED desired.policies: 0.6.0 cannot enforce traffic policy")
+    direct = {"name": "direct", "type": "direct"}
+    if data.get("egresses", []) not in ([], [direct], [{"name": "direct"}]):
+        raise ValueError("UNSUPPORTED desired.egresses: 0.6.0 supports direct only")
 
-    raw_egresses = data.get("egresses", [{"name": "direct", "type": "direct"}])
-    if not isinstance(raw_egresses, list):
-        raise ValueError("desired.egresses must be a list")
-    egresses: list[dict[str, Any]] = []
-    egress_names: set[str] = set()
-    for eg in raw_egresses:
-        if not isinstance(eg, dict) or not isinstance(eg.get("name"), str) or not TAG_RE.fullmatch(eg["name"]):
-            raise ValueError("desired.egresses item must have valid name")
-        etype = eg.get("type", "direct")
-        if etype not in ("direct", "socks5"):
-            raise ValueError(f"unsupported egress type: {etype!r}")
-        if eg["name"] in egress_names:
-            raise ValueError(f"duplicate egress name: {eg['name']}")
-        egress_names.add(eg["name"])
-        egresses.append({"name": eg["name"], "type": etype})
-    if "direct" not in egress_names:
-        egresses.insert(0, {"name": "direct", "type": "direct"})
-        egress_names.add("direct")
-
+    seen_ids: set[str] = set()
     raw_users = data.get("users", [])
     if not isinstance(raw_users, list):
         raise ValueError("desired.users must be a list")
@@ -232,6 +220,11 @@ def validate_desired_state(
         if not isinstance(raw_u, dict):
             raise ValueError("desired.users item must be an object")
         tag = _validate_tag(raw_u.get("tag"))
+        _only_fields(raw_u, {"user_id", "tag", "enabled", "role", "display_name", "department"}, f"user {tag}")
+        uid = raw_u.get("user_id")
+        if not isinstance(uid, str) or not UUID_RE.fullmatch(uid) or uid != uid.lower() or uid in seen_ids:
+            raise ValueError(f"missing, invalid or duplicate user_id for {tag}")
+        seen_ids.add(uid)
         if tag in seen_tags:
             raise ValueError(f"duplicate desired user tag: {tag}")
         seen_tags.add(tag)
@@ -239,19 +232,19 @@ def validate_desired_state(
         if not isinstance(enabled, bool):
             raise ValueError(f"user {tag} enabled must be boolean")
         role = raw_u.get("role") or ("owner" if tag == "owner" else "member")
-        if role not in ("owner", "member"):
+        if role != ("owner" if tag == "owner" else "member"):
             raise ValueError(f"invalid role for user {tag}: {role!r}")
         if tag == "owner" and not enabled:
             raise ValueError("owner user must stay enabled in desired state")
-        rec: dict[str, Any] = {"tag": tag, "enabled": enabled, "role": role}
+        rec: dict[str, Any] = {"user_id": uid, "tag": tag, "enabled": enabled, "role": role}
         if raw_u.get("display_name"):
             rec["display_name"] = str(raw_u["display_name"])[:64]
         if raw_u.get("department"):
             rec["department"] = str(raw_u["department"])[:64]
         users.append(rec)
     if "owner" not in seen_tags:
-        users.insert(0, {"tag": "owner", "enabled": True, "role": "owner"})
-        seen_tags.add("owner")
+        raise ValueError("desired owner identity missing")
+    owner_id = next(u["user_id"] for u in users if u["tag"] == "owner")
     users.sort(key=lambda u: (0 if u["tag"] == "owner" else 1, u["tag"]))
 
     known_node_ids = {n["node_id"]: n for n in (nodes or []) if isinstance(n, dict) and n.get("node_id")}
@@ -269,7 +262,7 @@ def validate_desired_state(
         if nid in seen_nodes:
             raise ValueError(f"duplicate deployment node_id: {nid}")
         seen_nodes.add(nid)
-        if known_node_ids and nid not in known_node_ids:
+        if nodes is not None and nid not in known_node_ids:
             raise ValueError(f"deployment references unknown node_id: {nid}")
         node_name = raw_d.get("node_name") or (known_node_ids[nid].get("name") if nid in known_node_ids else "")
         if not isinstance(node_name, str) or not TAG_RE.fullmatch(node_name):
@@ -278,39 +271,31 @@ def validate_desired_state(
         if not isinstance(enabled, bool):
             raise ValueError(f"deployment {node_name} enabled must be boolean")
 
-        svc_raw = raw_d.get("service") or {}
+        _only_fields(raw_d, {"node_id", "node_name", "enabled", "service", "bindings",
+                             "manage_extra_users", "policy_refs", "egress_ref"}, f"deployment {node_name}")
+        if nid in known_node_ids and node_name != known_node_ids[nid]["name"]:
+            raise ValueError(f"deployment name mismatch for {nid}")
+        svc_raw = raw_d.get("service", {})
         if not isinstance(svc_raw, dict):
             raise ValueError(f"deployment {node_name} service must be an object")
+        _only_fields(svc_raw, {"port", "reality_server_name", "server"}, f"service {node_name}")
         svc = {
             "port": _validate_port(svc_raw.get("port")),
             "reality_server_name": _validate_sni(svc_raw.get("reality_server_name")),
             "server": _validate_server(svc_raw.get("server")),
         }
 
-        tags_raw = raw_d.get("user_tags", ["owner"])
-        if not isinstance(tags_raw, list):
-            raise ValueError(f"deployment {node_name} user_tags must be a list")
-        user_tags: list[str] = []
-        seen_ut: set[str] = set()
-        for t in tags_raw:
-            tag = _validate_tag(t)
-            if tag not in seen_tags:
-                raise ValueError(f"deployment {node_name} references undeclared user {tag}")
-            if tag not in seen_ut:
-                seen_ut.add(tag)
-                user_tags.append(tag)
-        if "owner" not in seen_ut:
-            user_tags.insert(0, "owner")
-        user_tags = ["owner"] + sorted(t for t in user_tags if t != "owner")
-
-        manage_extra = bool(raw_d.get("manage_extra_users", False))
-        p_refs = list(raw_d.get("policy_refs") or [])
-        for pr in p_refs:
-            if not isinstance(pr, str) or (policy_names and pr not in policy_names):
-                raise ValueError(f"deployment {node_name} references unknown policy_ref {pr!r}")
-        eg_ref = str(raw_d.get("egress_ref") or "direct")
-        if eg_ref not in egress_names:
-            raise ValueError(f"deployment {node_name} references unknown egress_ref {eg_ref!r}")
+        bindings = raw_d.get("bindings")
+        if not isinstance(bindings, dict) or bindings.get(owner_id) != "enabled":
+            raise ValueError(f"deployment {node_name} must include the enabled owner binding")
+        for uid, state in bindings.items():
+            if uid not in seen_ids or state not in ("enabled", "disabled", "revoked"):
+                raise ValueError(f"invalid user binding in {node_name}: {uid}")
+        manage_extra = raw_d.get("manage_extra_users", False)
+        if not isinstance(manage_extra, bool):
+            raise ValueError(f"deployment {node_name} manage_extra_users must be boolean")
+        if raw_d.get("policy_refs", []) != [] or raw_d.get("egress_ref", "direct") != "direct":
+            raise ValueError(f"UNSUPPORTED policy or egress for {node_name}: only direct without rules is available")
 
         deployments.append(
             {
@@ -318,10 +303,10 @@ def validate_desired_state(
                 "node_name": node_name,
                 "enabled": enabled,
                 "service": svc,
-                "user_tags": user_tags,
+                "bindings": dict(sorted(bindings.items())),
                 "manage_extra_users": manage_extra,
-                "policy_refs": p_refs,
-                "egress_ref": eg_ref,
+                "policy_refs": [],
+                "egress_ref": "direct",
             }
         )
     deployments.sort(key=lambda d: d["node_name"])
@@ -330,8 +315,8 @@ def validate_desired_state(
         "schema": DESIRED_SCHEMA,
         "users": users,
         "deployments": deployments,
-        "policies": policies,
-        "egresses": egresses,
+        "policies": [],
+        "egresses": [direct],
     }
     if data.get("migrated_at"):
         out["migrated_at"] = str(data["migrated_at"])
@@ -439,7 +424,15 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, ensure_ascii=False, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
+        if os.name == "posix":
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     except BaseException:
         try:
             tmp.unlink()
@@ -484,8 +477,16 @@ def record_observed_node_config(
 ) -> None:
     """Persist sanitized secret-free observed config parameters locally."""
     assert_secret_free(payload, path="observed")
+    if not isinstance(payload.get("instance_id"), str) or not UUID_RE.fullmatch(payload["instance_id"]):
+        raise ValueError("invalid observed instance_id")
+    rows = payload.get("users")
+    if (not isinstance(rows, list) or not rows
+            or any(not isinstance(u, dict) or not isinstance(u.get("enabled"), bool)
+                   or not isinstance(u.get("tag"), str) or not TAG_RE.fullmatch(u["tag"]) for u in rows)
+            or len({u["tag"] for u in rows}) != len(rows) or not any(u["tag"] == "owner" for u in rows)):
+        raise ValueError("invalid or incomplete observed user set")
     doc = {
-        "schema": "observed-config/v1",
+        "schema": "observed-config/v2",
         "node_id": node_id,
         "instance_id": payload.get("instance_id"),
         "observed_at": payload.get("observed_at") or _utc_now(),
@@ -494,10 +495,13 @@ def record_observed_node_config(
         "server_fingerprint": payload.get("server_fingerprint"),
         "config_nonsecret_sha256": payload.get("config_nonsecret_sha256"),
         "generation": payload.get("generation"),
+        "revision": payload.get("revision"),
+        "last_recovery_id": payload.get("last_recovery_id"),
         "capabilities": list(payload.get("capabilities") or []),
         "users": sorted(
             [
-                {"tag": str(u["tag"]), "enabled": bool(u.get("enabled", True))}
+                {"tag": str(u["tag"]), "enabled": u["enabled"], "user_id": u.get("user_id"),
+                 "has_active_credential": u.get("has_active_credential")}
                 for u in (payload.get("users") or [])
                 if isinstance(u, dict) and isinstance(u.get("tag"), str)
             ],
@@ -579,12 +583,16 @@ def refresh_observed_nodes(
                     "server_fingerprint": sdoc.get("server_fingerprint"),
                     "config_nonsecret_sha256": sdoc.get("config_nonsecret_sha256"),
                     "generation": sdoc.get("current_generation"),
+                    "revision": sdoc.get("revision"),
+                    "last_recovery_id": sdoc.get("last_recovery_id"),
                     "capabilities": pf["capabilities"],
                     "users": sdoc.get("users") or [],
                 },
             )
             refreshed.append({"node_id": nid, "node_name": n["name"], "ok": True})
         else:
+            # Never reuse a previous success after a failed, explicit refresh.
+            (_observed_dir(host, create=False) / f"{nid}.json").unlink(missing_ok=True)
             refreshed.append({"node_id": nid, "node_name": n["name"], "ok": False, "code": pf.get("code"), "detail": pf.get("detail")})
     return {"schema": "observed-refresh/v1", "nodes": refreshed}
 
@@ -671,24 +679,15 @@ def _collect_node_observation(
     if obs_cfg_path.is_file():
         try:
             raw = json.loads(obs_cfg_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and raw.get("node_id") == nid:
+            if (isinstance(raw, dict) and raw.get("schema") == "observed-config/v2"
+                    and raw.get("node_id") == nid):
                 obs_cfg = raw
         except (OSError, json.JSONDecodeError):
             obs_cfg = None
 
-    timestamps: list[tuple[str, float]] = []
-    if obs_cfg and obs_cfg.get("observed_at"):
-        age = _parse_iso_age(obs_cfg.get("observed_at"), now_ts)
-        if age is not None:
-            timestamps.append(("observed_config", age))
-    if inspect_row and inspect_row.get("observed_at"):
-        age = _parse_iso_age(inspect_row.get("observed_at"), now_ts)
-        if age is not None:
-            timestamps.append(("inspect", age))
-    if fleet_node_snap and fleet_node_snap.get("synced_at"):
-        age = _parse_iso_age(fleet_node_snap.get("synced_at"), now_ts)
-        if age is not None:
-            timestamps.append(("fleet_db", age))
+    # Only a transaction snapshot captures identity, config and users together.
+    # A more recent monitor tick or database sync cannot freshen this snapshot.
+    age = _parse_iso_age((obs_cfg or {}).get("observed_at"), now_ts)
 
     # Extract instance_id
     instance_id = (
@@ -730,27 +729,18 @@ def _collect_node_observation(
             if u.get("tag")
         }
 
-    # Check freshness & health degradation
-    if not timestamps and monitor_row is None:
-        fresh = False
+    fresh = False
+    if age is None or not obs_cfg:
         freshness_reason = "MISSING_OBSERVATION"
+    elif age < -30 or age > fresh_ttl:
+        freshness_reason = "CLOCK_SKEW" if age < -30 else "STALE_OBSERVATION"
+    elif not all(obs_cfg.get(k) for k in ("instance_id", "generation", "revision", "users", "config_nonsecret_sha256")):
+        freshness_reason = "INCOMPLETE_SNAPSHOT"
+    elif any(row and row.get("instance_id") and row["instance_id"] != instance_id
+             for row in (fleet_node_snap, inspect_row, monitor_row)):
+        freshness_reason = "INSTANCE_MISMATCH"
     else:
-        min_age = min((a for _, a in timestamps), default=None)
-        if min_age is None:
-            # monitor_row present without ISO age -> check monitor observation state
-            m_obs_state = (monitor_row or {}).get("observation_state")
-            if m_obs_state in ("OK", "UNSUPPORTED"):
-                fresh = True
-                freshness_reason = "OK"
-            else:
-                fresh = False
-                freshness_reason = "NO_OBSERVATION"
-        elif min_age < -30 or min_age > fresh_ttl:
-            fresh = False
-            freshness_reason = "CLOCK_SKEW" if min_age < -30 else "STALE_OBSERVATION"
-        else:
-            fresh = True
-            freshness_reason = "OK"
+        fresh, freshness_reason = True, "OK"
 
     if monitor_row and monitor_row.get("observation_state") in ("TIMEOUT", "ERROR", "AUTH_FAILED"):
         fresh = False
@@ -790,8 +780,11 @@ def _collect_node_observation(
         "server_fingerprint": server_fp,
         "config_nonsecret_sha256": cfg_nonsecret,
         "generation": (obs_cfg or {}).get("generation"),
+        "revision": (obs_cfg or {}).get("revision"),
+        "last_recovery_id": (obs_cfg or {}).get("last_recovery_id"),
         "capabilities": list((obs_cfg or {}).get("capabilities") or []),
         "users": users_by_tag,
+        "user_details": {u["tag"]: u for u in (obs_cfg or {}).get("users", [])},
     }
 
 
@@ -834,7 +827,12 @@ def migrate_workspace_to_desired(
     with host.fleet_op_lock():
         ws = _workspace_module(host)
         registry = host.load_registry()
-        if isinstance(registry.get("desired"), dict) and not force:
+        if not ws.workspace_trust_active():
+            raise ValueError("UNSUPPORTED: initialize an independent second-generation workspace")
+        ws.load_workspace_manifest()
+        if isinstance(registry.get("desired"), dict) and force:
+            raise ValueError("refusing to overwrite existing desired identities and revocations")
+        if isinstance(registry.get("desired"), dict):
             return {
                 "ok": True,
                 "already_migrated": True,
@@ -857,12 +855,11 @@ def migrate_workspace_to_desired(
         try:
             _maybe_fail_migrate("stage")
             nodes = registry.get("nodes") or []
-            _, user_snaps = _read_fleet_db_snapshots(host)
+            node_snaps, _ = _read_fleet_db_snapshots(host)
             now_ts = time.time()
-            inspect_rows = _read_inspection_latest(host, nodes)
 
             user_map: dict[str, dict[str, Any]] = {
-                "owner": {"tag": "owner", "enabled": True, "role": "owner"}
+                "owner": {"user_id": str(uuid.uuid4()), "tag": "owner", "enabled": True, "role": "owner"}
             }
             deployments: list[dict[str, Any]] = []
 
@@ -878,42 +875,31 @@ def migrate_workspace_to_desired(
                     except (OSError, json.JSONDecodeError):
                         obs_cfg = {}
 
-                insp = inspect_rows.get(nid)
-                port = obs_cfg.get("port")
-                sni = obs_cfg.get("reality_server_name")
-                if port is None and isinstance((insp or {}).get("snapshot"), dict):
-                    for lr in (insp["snapshot"].get("listeners") or {}).get("items") or []:
-                        if lr.get("protocol") == "TCP" and lr.get("scope") != "LOOPBACK" and lr.get("port"):
-                            port = int(lr["port"])
-                            break
+                age = _parse_iso_age(obs_cfg.get("observed_at"), now_ts)
+                snapshot = node_snaps.get(nid, {})
+                if (obs_cfg.get("schema") != "observed-config/v2" or obs_cfg.get("node_id") != nid
+                        or age is None or not -30 <= age <= DEFAULT_FRESH_TTL_SECONDS
+                        or CAP_DECLARATIVE_APPLY not in obs_cfg.get("capabilities", [])
+                        or not all(obs_cfg.get(key) for key in ("users", "generation", "revision", "instance_id",
+                                                               "config_nonsecret_sha256", "port", "reality_server_name"))
+                        or snapshot.get("instance_id") not in (None, obs_cfg["instance_id"])
+                        or snapshot.get("vincula_version") not in (None, SUPPORTED_NODE_VERSION)):
+                    raise ValueError(f"{n['name']}: fresh compatible observation required, use desired migrate --refresh")
+                port = obs_cfg["port"]
+                sni = obs_cfg["reality_server_name"]
 
-                node_user_tags = ["owner"]
-                if isinstance(obs_cfg.get("users"), list) and obs_cfg["users"]:
-                    for u in obs_cfg["users"]:
-                        tag = str(u["tag"])
-                        enabled = bool(u.get("enabled", True))
-                        if tag not in user_map:
-                            user_map[tag] = {
-                                "tag": tag,
-                                "enabled": enabled,
-                                "role": "owner" if tag == "owner" else "member",
-                            }
-                        if enabled and tag not in node_user_tags:
-                            node_user_tags.append(tag)
-                else:
-                    for u in user_snaps.get(nid, []):
-                        tag = str(u.get("tag") or "")
-                        if not tag or not TAG_RE.fullmatch(tag):
-                            continue
-                        enabled = bool(int(u.get("enabled", 1)))
-                        if tag not in user_map:
-                            user_map[tag] = {
-                                "tag": tag,
-                                "enabled": enabled,
-                                "role": "owner" if tag == "owner" else "member",
-                            }
-                        if enabled and tag not in node_user_tags:
-                            node_user_tags.append(tag)
+                # Owner credentials are local to the instance. Never merge members by name.
+                bindings = {user_map["owner"]["user_id"]: "enabled"}
+                for u in obs_cfg["users"]:
+                    tag = _validate_tag(u["tag"])
+                    if tag == "owner":
+                        continue
+                    uid = u.get("user_id")
+                    if not uid or (tag in user_map and uid != user_map[tag]["user_id"]):
+                        raise ValueError(f"ambiguous user identity for {tag} on {n['name']}")
+                    user_map[tag] = {"user_id": uid, "tag": tag, "enabled": True, "role": "member"}
+                    bindings[uid] = ("enabled" if u["enabled"] else
+                                     "revoked" if u.get("has_active_credential") is False else "disabled")
 
                 deployments.append(
                     {
@@ -925,7 +911,7 @@ def migrate_workspace_to_desired(
                             "reality_server_name": sni,
                             "server": None,
                         },
-                        "user_tags": ["owner"] + sorted(t for t in node_user_tags if t != "owner"),
+                        "bindings": bindings,
                         "manage_extra_users": False,
                         "policy_refs": [],
                         "egress_ref": "direct",
@@ -988,58 +974,65 @@ def get_desired_state(host: Any) -> dict[str, Any]:
     return _require_desired_state(registry)
 
 
+def _selected_deployments(desired: dict, node_names: Optional[list[str]]) -> list[dict]:
+    by_name = {d["node_name"]: d for d in desired["deployments"]}
+    if node_names is None:
+        return list(by_name.values())
+    if not node_names or set(node_names) - by_name.keys():
+        raise ValueError("unknown or empty deployment scope")
+    return [by_name[name] for name in dict.fromkeys(node_names)]
+
+
+def _save_desired(host: Any, registry: dict, desired: dict) -> dict:
+    validated = validate_desired_state(desired, nodes=registry["nodes"])
+    if registry["desired"] != validated:
+        host.save_registry(None, {**registry, "desired": validated})
+    return validated
+
+
 def set_desired_user(
     host: Any,
     tag: str,
     *,
-    enabled: bool = True,
+    enabled: Optional[bool] = None,
     node_names: Optional[list[str]] = None,
     display_name: Optional[str] = None,
     department: Optional[str] = None,
 ) -> dict[str, Any]:
     tag = _validate_tag(tag)
-    if tag == "owner" and not enabled:
+    if tag == "owner" and enabled is False:
         raise ValueError("owner user cannot be disabled in desired state")
     with host.fleet_op_lock():
         registry = host.load_registry()
         desired = _require_desired_state(registry)
-        users = [dict(u) for u in desired["users"]]
-        found = next((u for u in users if u["tag"] == tag), None)
-        if found is None:
-            rec: dict[str, Any] = {
-                "tag": tag,
-                "enabled": enabled,
-                "role": "owner" if tag == "owner" else "member",
-            }
-            if display_name:
-                rec["display_name"] = display_name
-            if department:
-                rec["department"] = department
-            users.append(rec)
-        else:
-            found["enabled"] = enabled
-            if display_name is not None:
-                found["display_name"] = display_name
-            if department is not None:
-                found["department"] = department
-
-        target_set = set(node_names) if node_names is not None else None
-        deployments = [dict(d) for d in desired["deployments"]]
-        for dep in deployments:
-            if target_set is not None and dep["node_name"] not in target_set:
-                continue
-            tags = list(dep["user_tags"])
-            if tag not in tags:
-                tags.append(tag)
-                dep["user_tags"] = tags
-
-        desired["users"] = users
-        desired["deployments"] = deployments
-        validated = validate_desired_state(desired, nodes=registry.get("nodes") or [])
-        new_registry = dict(registry)
-        new_registry["desired"] = validated
-        host.save_registry(None, new_registry)
-        return validated
+        deps = _selected_deployments(desired, node_names)
+        user = next((u for u in desired["users"] if u["tag"] == tag), None)
+        new = user is None
+        if new:
+            if enabled is False:
+                raise ValueError(f"cannot disable unknown user {tag}")
+            user = {"tag": tag, "user_id": str(uuid.uuid4()), "role": "member", "enabled": True}
+            desired["users"].append(user)
+        uid = user["user_id"]
+        if display_name is not None:
+            user["display_name"] = display_name
+        if department is not None:
+            user["department"] = department
+        if new:
+            for dep in deps:
+                dep["bindings"][uid] = "enabled"
+        elif enabled is not None:
+            if node_names is None:
+                # Global suspension is a gate. Preserve each local decision on resume.
+                user["enabled"] = enabled
+            else:
+                if enabled and not user["enabled"]:
+                    raise ValueError(f"{tag} is globally disabled")
+                for dep in deps:
+                    if not enabled and dep["bindings"].get(uid) not in ("enabled", "disabled"):
+                        raise ValueError(f"no active deployment of {tag} on {dep['node_name']}")
+                    dep["bindings"][uid] = "enabled" if enabled else "disabled"
+        return _save_desired(host, registry, desired)
 
 
 def remove_desired_user(
@@ -1054,19 +1047,16 @@ def remove_desired_user(
     with host.fleet_op_lock():
         registry = host.load_registry()
         desired = _require_desired_state(registry)
-        target_set = set(node_names) if node_names is not None else None
-        deployments = [dict(d) for d in desired["deployments"]]
-        for dep in deployments:
-            if target_set is None or dep["node_name"] in target_set:
-                dep["user_tags"] = [t for t in dep["user_tags"] if t != tag]
-        if target_set is None:
-            desired["users"] = [u for u in desired["users"] if u["tag"] != tag]
-        desired["deployments"] = deployments
-        validated = validate_desired_state(desired, nodes=registry.get("nodes") or [])
-        new_registry = dict(registry)
-        new_registry["desired"] = validated
-        host.save_registry(None, new_registry)
-        return validated
+        user = next((u for u in desired["users"] if u["tag"] == tag), None)
+        if user is None:
+            raise ValueError(f"unknown user {tag}")
+        uid = user["user_id"]
+        for dep in _selected_deployments(desired, node_names):
+            if uid in dep["bindings"]:
+                dep["bindings"][uid] = "revoked"
+            elif node_names is not None:
+                raise ValueError(f"unknown deployment of {tag} on {dep['node_name']}")
+        return _save_desired(host, registry, desired)
 
 
 def set_desired_node_service(
@@ -1089,7 +1079,7 @@ def set_desired_node_service(
                 "node_name": node["name"],
                 "enabled": bool(node.get("enabled", True)),
                 "service": {"port": None, "reality_server_name": None, "server": None},
-                "user_tags": ["owner"],
+                "bindings": {next(u["user_id"] for u in desired["users"] if u["tag"] == "owner"): "enabled"},
                 "manage_extra_users": False,
                 "policy_refs": [],
                 "egress_ref": "direct",
@@ -1215,10 +1205,26 @@ def _evaluate_deployment_diff(
     if obs_users is None:
         items.append({"resource": "users", "state": STATE_UNKNOWN, "reason": "USERS_UNOBSERVED"})
     else:
-        desired_tag_set = set(dep["user_tags"])
-        for tag in dep["user_tags"]:
-            u_def = users_by_tag.get(tag, {"tag": tag, "enabled": True})
-            want_enabled = bool(u_def.get("enabled", True))
+        desired_tag_set = set()
+        for tag, u_def in users_by_tag.items():
+            uid = u_def["user_id"]
+            binding = dep["bindings"].get(uid)
+            if binding is None:
+                continue
+            desired_tag_set.add(tag)
+            observed = obs["user_details"].get(tag, {})
+            if tag != "owner" and tag in obs_users and observed.get("user_id") != uid:
+                items.append({"resource": f"user:{tag}", "state": STATE_UNKNOWN, "reason": "USER_ID_MISMATCH"})
+                continue
+            if binding == "revoked":
+                pending = tag in obs_users and (obs_users[tag] or observed.get("has_active_credential") is not False)
+                items.append({"resource": f"user:{tag}", "state": STATE_DRIFT if pending else STATE_MATCH,
+                              "desired": "revoked"})
+                if pending:
+                    changes.append({"kind": "revoke_user", "tag": tag, "enabled": False, "explicit_deletion": True,
+                                    "credential_impact": "revoke_active_credentials"})
+                continue
+            want_enabled = u_def["enabled"] and binding == "enabled"
             if tag not in obs_users:
                 items.append(
                     {
@@ -1237,7 +1243,7 @@ def _evaluate_deployment_diff(
                         "department": u_def.get("department") or "",
                     }
                 )
-            elif bool(obs_users[tag]) != want_enabled:
+            elif bool(obs_users[tag]) != want_enabled or (want_enabled and observed.get("has_active_credential") is False):
                 items.append(
                     {
                         "resource": f"user:{tag}",
@@ -1286,6 +1292,13 @@ def _evaluate_deployment_diff(
                 else:
                     extra_warnings.append(obs_tag)
 
+    for change in changes:
+        tag = change.get("tag")
+        if tag in users_by_tag and change["kind"] != "remove_extra_user":
+            change["user_id"] = users_by_tag[tag]["user_id"]
+            if not users_by_tag[tag]["enabled"]:
+                change["scope"] = "global_disable"
+
     # Check degraded health
     if obs.get("degraded"):
         items.append(
@@ -1310,15 +1323,20 @@ def _evaluate_deployment_diff(
     else:
         agg = STATE_MATCH
 
-    blocked = agg == STATE_UNKNOWN
+    blocked = agg in (STATE_UNKNOWN, STATE_DEGRADED) or not dep["enabled"]
     return {
         "node_id": dep["node_id"],
         "node_name": dep["node_name"],
         "state": agg,
-        "reason": obs["freshness_reason"] if agg == STATE_UNKNOWN else agg,
+        "reason": ("DEPLOYMENT_DISABLED" if not dep["enabled"] else next(
+            (it.get("reason", "INCOMPLETE_OBSERVATION") for it in items if it["state"] == STATE_UNKNOWN), agg
+        )),
         "instance_id": obs.get("instance_id"),
         "config_nonsecret_sha256": obs.get("config_nonsecret_sha256"),
         "generation": obs.get("generation"),
+        "revision": obs.get("revision"),
+        "last_recovery_id": obs.get("last_recovery_id"),
+        "affected_users": sorted(tag for tag, enabled in (obs_users or {}).items() if enabled),
         "capabilities": list(obs.get("capabilities") or []),
         "items": items,
         "changes": changes,
@@ -1345,6 +1363,8 @@ def compute_desired_diff(
     if node_name:
         target_node = _find_node(registry, node_name)
         target_deps = [d for d in desired["deployments"] if d["node_id"] == target_node["node_id"]]
+        if not target_deps or target_node.get("status") == "retired":
+            raise ValueError(f"unknown or retired deployment: {node_name}")
     else:
         target_deps = list(desired["deployments"])
 
@@ -1376,6 +1396,9 @@ def compute_desired_diff(
             obs=obs,
             allow_remove_extra=allow_remove_extra,
         )
+        if not node.get("enabled", True):
+            res["blocked"] = True
+            res["reason"] = "NODE_DISABLED"
         results.append(res)
         counts[res["state"]] = counts.get(res["state"], 0) + 1
 
@@ -1389,6 +1412,25 @@ def compute_desired_diff(
     }
     assert_secret_free(doc, path="diff")
     return doc
+
+
+def _credential_revision(host: Any, node: dict) -> str:
+    """Bind approval to selectors and file rotation without storing key material or paths."""
+    bindings = host.load_bindings()["bindings"]
+    selectors = []
+    for purpose in ("admin", "observe"):
+        ref = node.get(purpose + "_credential_ref")
+        entry = bindings.get(ref, {})
+        path = entry.get("path") or (node.get("identity_file") if purpose == "admin" else None)
+        stamp = None
+        if path:
+            try:
+                info = Path(path).stat()
+                stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
+            except OSError:
+                stamp = "unavailable"
+        selectors.append((ref, entry, stamp))
+    return _sha256_obj(selectors)
 
 
 def build_reconcile_plan(
@@ -1413,6 +1455,14 @@ def build_reconcile_plan(
     registry = host.load_registry()
     desired = _require_desired_state(registry)
     desired_digest = _sha256_obj(desired)
+    node_map = {node["node_id"]: node for node in registry["nodes"]}
+    global_suspensions = {
+        u["tag"]: sorted(dep["node_name"] for dep in desired["deployments"]
+                         if dep["bindings"].get(u["user_id"]) in ("enabled", "disabled"))
+        for u in desired["users"] if not u["enabled"]
+    }
+    if diff["workspace_revision"] != ws_rev or diff["workspace_state_digest"] != ws_digest:
+        raise ValueError("PLAN_STALE: workspace changed during planning")
 
     preconditions: dict[str, dict[str, Any]] = {}
     all_changes: list[dict[str, Any]] = []
@@ -1441,7 +1491,15 @@ def build_reconcile_plan(
             "config_nonsecret_sha256": nres.get("config_nonsecret_sha256"),
             "required_capabilities": req_caps,
             "expected_state": nres["state"],
+            "generation": nres.get("generation"),
+            "revision": nres.get("revision"),
+            "last_recovery_id": nres.get("last_recovery_id"),
+            "capabilities": sorted(nres.get("capabilities", [])),
+            "credential_revision": _credential_revision(host, node_map[nid]),
+            "affected_users": nres.get("affected_users", []) if node_changes else [],
         }
+        if node_changes and not set(req_caps).issubset(nres.get("capabilities", [])):
+            blocked_nodes.append({"node_id": nid, "node_name": nname, "reason": "CAPABILITY_UNSUPPORTED"})
         if nres["blocked"]:
             blocked_nodes.append({"node_id": nid, "node_name": nname, "reason": nres["reason"]})
         if nres["extra_warnings"]:
@@ -1456,6 +1514,14 @@ def build_reconcile_plan(
         for ch in node_changes:
             all_changes.append({"node_id": nid, "node_name": nname, **ch})
 
+    if node_name and any(ch.get("scope") == "global_disable" and len(global_suspensions[ch["tag"]]) > 1
+                         for ch in all_changes):
+        raise ValueError("global suspension requires an unscoped plan covering all deployments")
+    if has_reconfig and (operation_type != "node.reconfigure" or len(targets) != 1
+                         or any(c["kind"] != "reconfigure" for c in all_changes)):
+        raise ValueError("R-03 requires a separate node reconfigure plan without user changes")
+    if not has_reconfig and all_changes and operation_type == "node.reconfigure":
+        raise ValueError("R-03 cannot apply user changes")
     is_noop = (len(all_changes) == 0) and (len(blocked_nodes) == 0)
     action = "BLOCKED_UNKNOWN" if blocked_nodes else ("NOOP" if is_noop else "APPLY")
 
@@ -1465,26 +1531,23 @@ def build_reconcile_plan(
         "workspace_revision": ws_rev,
         "workspace_state_digest": ws_digest,
         "desired_digest": desired_digest,
+        "affected_instances": sorted({ch["node_name"] for ch in all_changes}),
+        "global_suspensions": global_suspensions,
         "allow_remove_extra": bool(allow_remove_extra),
         "target": targets,
         "action": action,
         "precondition": preconditions,
         "changes": all_changes,
+        "confirmation_timeout": CONFIRMATION_TIMEOUT_SECONDS,
+        "approval_ttl": APPROVAL_TTL_SECONDS,
         "blocked_nodes": blocked_nodes,
         "extra_warnings": extra_warnings,
     }
-    plan_digest = _sha256_obj(canonical_basis)
-    plan_id = "plan-" + plan_digest.split(":", 1)[1][:12]
-
-    plan: dict[str, Any] = {
-        **canonical_basis,
-        "operation_id": plan_id,
-        "plan_id": plan_id,
-        "plan_digest": plan_digest,
-        "noop": is_noop,
+    canonical_basis.update({
         "risk": {
             "level": "medium" if all_changes else "none",
             "service_restart": bool(all_changes),
+            "session_impact": "all connections on changed instances may be interrupted" if all_changes else "none",
             "client_refresh_required": bool(has_reconfig),
             "explicit_deletions": bool(explicit_deletions),
         },
@@ -1496,6 +1559,15 @@ def build_reconcile_plan(
             "strategy": "node_lkg_auto_rollback",
             "automatic": True,
         },
+    })
+    plan_digest = _sha256_obj(canonical_basis)
+    plan_id = "plan-" + plan_digest.split(":", 1)[1][:12]
+    plan: dict[str, Any] = {
+        **canonical_basis,
+        "operation_id": plan_id,
+        "plan_id": plan_id,
+        "plan_digest": plan_digest,
+        "noop": is_noop,
         "approval": {
             "required": bool(all_changes),
             "approved": False,
@@ -1509,7 +1581,15 @@ def build_reconcile_plan(
     }
     assert_secret_free(plan, path="plan")
     if save:
-        _atomic_write_json(_plans_dir(host) / f"{plan_id}.json", plan)
+        with host.fleet_op_lock():
+            path = _plans_dir(host) / f"{plan_id}.json"
+            if path.is_file():
+                existing = load_plan(host, plan_id)
+                if existing["result"]["status"] in ("EXECUTING", "SUCCEEDED", "PARTIAL") or (
+                    existing.get("approval", {}).get("approved") and existing["approval"].get("expires_at", 0) > time.time()
+                ):
+                    return existing
+            _atomic_write_json(path, plan)
     return plan
 
 
@@ -1522,6 +1602,13 @@ def load_plan(host: Any, plan_id: str) -> dict[str, Any]:
     doc = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or doc.get("plan_id") != plan_id:
         raise ValueError(f"corrupt plan file: {plan_id}")
+    basis = {k: v for k, v in doc.items() if k not in {
+        "operation_id", "plan_id", "plan_digest", "noop", "approval", "result"
+    }}
+    digest = _sha256_obj(basis)
+    if (doc.get("plan_digest") != digest or plan_id != "plan-" + digest.split(":")[1][:12]
+            or doc.get("operation_id") != plan_id or doc.get("noop") != (doc.get("action") == "NOOP")):
+        raise ValueError("PLAN_STALE: plan contents changed")
     return doc
 
 
@@ -1574,10 +1661,14 @@ def approve_plan(host: Any, plan_id: str) -> tuple[int, dict[str, Any]]:
                 "plan_id": plan_id,
                 "detail": "cannot approve plan with UNKNOWN node observations; refresh observations first",
             }
+        if plan["result"]["status"] in ("EXECUTING", "PARTIAL", "SUCCEEDED"):
+            return EXIT_ERROR, {"ok": False, "code": "APPROVAL_CONSUMED", "plan_id": plan_id}
         plan["approval"] = {
             "required": bool(plan["changes"]),
             "approved": True,
             "approved_at": _utc_now(),
+            "attempt_id": str(uuid.uuid4()),
+            "expires_at": int(time.time()) + plan["approval_ttl"],
             "approved_plan_digest": plan["plan_digest"],
             "approved_workspace_revision": ws_rev,
         }
@@ -1590,8 +1681,10 @@ def approve_plan(host: Any, plan_id: str) -> tuple[int, dict[str, Any]]:
 def _default_ssh_json(host: Any, node: dict[str, Any], remote_cmd: list[str], *, credential_class: str = "admin", timeout: float = 30.0) -> tuple[int, Optional[dict[str, Any]], str]:
     ssh_host = node["ssh_host"]
     ssh_user = node.get("observe_ssh_user") if credential_class == "observe" else node["ssh_user"]
-    if not ssh_user:
-        ssh_user = node["ssh_user"]
+    if not ssh_user or (credential_class == "observe" and ssh_user == "root"):
+        return 1, None, "CREDENTIAL_UNBOUND"
+    if credential_class == "admin" and ssh_user != "root":
+        remote_cmd = ["sudo", "-n", *remote_cmd]
     ssh_port = int(node.get("ssh_port") or 22)
     extra, batch = host.prepare_ssh_host_key(ssh_host, ssh_port, None)
     identity = host.node_identity_file_for_class(node, credential_class)
@@ -1613,7 +1706,7 @@ def _default_ssh_json(host: Any, node: dict[str, Any], remote_cmd: list[str], *,
                 payload = parsed
         except json.JSONDecodeError:
             payload = None
-    detail = (proc.stderr or proc.stdout or "").strip()[:300]
+    detail = f"remote command exited {proc.returncode}" if proc.returncode else ""
     return int(proc.returncode), payload, detail
 
 
@@ -1626,6 +1719,10 @@ def _remote_preflight(
     rc_cap, cap_doc, cap_detail = ssh_call(host, node, ["vcl", "capabilities", "--json"])
     if rc_cap != 0 or not isinstance(cap_doc, dict) or cap_doc.get("schema") != "capabilities/v1":
         return {"ok": False, "code": "CAPABILITIES_UNAVAILABLE", "detail": cap_detail or "capabilities unavailable"}
+    if (cap_doc.get("node_version") != SUPPORTED_NODE_VERSION
+            or not isinstance(cap_doc.get("capabilities"), list)
+            or not all(isinstance(c, str) for c in cap_doc["capabilities"])):
+        return {"ok": False, "code": "UNSUPPORTED", "detail": "unsupported Node version or capabilities"}
     caps = list(cap_doc.get("capabilities") or [])
     if CAP_DECLARATIVE_APPLY not in caps:
         return {
@@ -1638,6 +1735,14 @@ def _remote_preflight(
     rc_tx, tx_doc, tx_detail = ssh_call(host, node, ["vcl", "config", "transaction", "status", "--json"])
     if rc_tx != 0 or not isinstance(tx_doc, dict) or tx_doc.get("schema") != "config-transaction/v1":
         return {"ok": False, "code": "NODE_STATUS_UNAVAILABLE", "detail": tx_detail or "config transaction status failed"}
+    if tx_doc.get("build_id") != SUPPORTED_BUILD_ID:
+        return {"ok": False, "code": "UNSUPPORTED", "detail": "unverified Node build"}
+    if (tx_doc.get("node_id") != node["node_id"] or not tx_doc.get("instance_id")
+            or not tx_doc.get("revision") or not tx_doc.get("current_generation") or not tx_doc.get("users")
+            or not tx_doc.get("reality_server_name") or not tx_doc.get("server_fingerprint")
+            or not tx_doc.get("config_nonsecret_sha256")
+            or tx_doc.get("pending_transaction") is not None):
+        return {"ok": False, "code": "NODE_STATUS_UNSAFE", "detail": "node mismatch, incomplete or pending transaction"}
     return {
         "ok": True,
         "capabilities": caps,
@@ -1682,12 +1787,121 @@ def _update_fleet_db_user_snapshot(
             conn.close()
 
 
+def load_apply_probe(host: Any, args: Any) -> Any:
+    path = getattr(args, "probe_profiles", None)
+    if not path:
+        return None
+    module = _load_sibling("vcl_apply_probe", "observation/probe.py")
+    profiles_path = Path(path).absolute()
+    if profiles_path.resolve().is_relative_to(host.fleet_home().resolve()):
+        raise ValueError("probe profiles must stay outside the portable Workspace")
+    try:
+        profiles = module.read_profiles(profiles_path)
+    except OSError:
+        raise ValueError("cannot read private probe profiles") from None
+    return module.ProxyProbe(profiles, sing_box=args.probe_sing_box)
+
+
+def _probe_ok(probe: Any, node: dict) -> bool:
+    try:
+        outcome = probe(node, timeout=15.0)
+        return outcome.get("success") is True and outcome.get("reason") == "OK"
+    except Exception:
+        return False
+
+
+def verify_recovery(host: Any, node: dict, operation_id: str, probe: Any, *, caller: Any = None) -> tuple:
+    """Match the recovery marker and the restored endpoint before clearing the fence."""
+    caller = caller or _default_ssh_json
+    refusal = {"status": "PARTIAL", "ok": False, "operation_id": operation_id,
+               "code": "RECOVERY_PROBE_REQUIRED"}
+    cmd = ["vcl", "config", "transaction"]
+    rc, status, _ = caller(host, node, [*cmd, "status", "--json"])
+    if (rc or not isinstance(status, dict) or status.get("schema") != "config-transaction/v1"
+            or status.get("build_id") != SUPPORTED_BUILD_ID or status.get("node_id") != node["node_id"]):
+        return EXIT_PARTIAL, refusal, ""
+    marker = status.get("pending_transaction") or {}
+    if (not operation_id or marker.get("operation_id") != operation_id
+            or marker.get("state") != "RECOVERY_PROBE_REQUIRED" or marker.get("node_id") != node["node_id"]
+            or marker.get("instance_id") != status.get("instance_id")
+            or marker.get("local_generation") != status.get("current_generation")):
+        return EXIT_PARTIAL, refusal, ""
+    if hasattr(probe, "profiles"):
+        profile = probe.profiles.get(node["name"], {})
+        if (profile.get("node_id") != node["node_id"] or profile["server_port"] != status.get("port")
+                or profile["server_name"] != status.get("reality_server_name")
+                or _sha256_text(profile["server"]) != status.get("server_fingerprint")):
+            return EXIT_PARTIAL, refusal, ""
+    if not _probe_ok(probe, node):
+        return EXIT_PARTIAL, refusal, ""
+    rc, receipt, _ = caller(host, node, [*cmd, "confirm-recovery", "--operation-id", operation_id, "--json"],
+                            timeout=45.0)
+    if (not isinstance(receipt, dict) or receipt.get("operation_id") != operation_id
+            or receipt.get("proxy_verification") != "CONFIRMED"
+            or receipt.get("generation") != marker["local_generation"]
+            or (rc, receipt.get("status")) not in ((EXIT_OK, "SUCCEEDED"), (EXIT_ROLLED_BACK, "ROLLED_BACK"))):
+        return EXIT_PARTIAL, refusal, ""
+    return rc, receipt, ""
+
+
+def _apply_and_confirm(host: Any, node: dict, tx_spec: dict, caller: Any, probe: Any) -> tuple:
+    """No client secrets cross SSH. Missing responses leave the local watchdog armed."""
+    operation = tx_spec["operation_id"]
+    cmd = ["vcl", "config", "transaction"]
+    try:
+        rc, result, _ = caller(host, node, [*cmd, "apply", "--json", "--spec-json", _canonical_json(tx_spec)],
+                               timeout=90.0)
+        if not isinstance(result, dict) or result.get("operation_id") != operation:
+            return EXIT_PARTIAL, None, "transaction outcome unknown"
+        if rc:
+            if result.get("code") == "RECOVERY_PROBE_REQUIRED":
+                return verify_recovery(host, node, operation, probe, caller=caller)
+            return rc, result, ""
+        if (result.get("status") != "AWAITING_CONFIRMATION" or result.get("node_id") != node["node_id"]
+                or result.get("instance_id") != tx_spec["expected_instance_id"]
+                or result.get("generation") != tx_spec["expected_generation"] + 1):
+            return EXIT_PARTIAL, None, "unexpected activation response"
+        success = _probe_ok(probe, node)
+        action = "confirm" if success else "abort"
+        try:
+            rc, result, _ = caller(host, node, [*cmd, action, "--operation-id", operation, "--json"], timeout=75.0)
+        except (OSError, subprocess.SubprocessError):
+            rc, result = EXIT_PARTIAL, None
+        if not isinstance(result, dict) or result.get("operation_id") != operation:
+            # Read back the durable receipt after a lost confirm. Never retry activation.
+            if not success:
+                return EXIT_PARTIAL, None, "rollback outcome unknown"
+            rc, status, _ = caller(host, node, [*cmd, "status", "--json"])
+            if (rc or not isinstance(status, dict) or status.get("schema") != "config-transaction/v1"
+                    or status.get("pending_transaction") is not None or status.get("node_id") != node["node_id"]
+                    or status.get("instance_id") != tx_spec["expected_instance_id"]):
+                return EXIT_PARTIAL, None, "confirmation outcome unknown"
+            result = status.get("last_operation")
+            if (not isinstance(result, dict) or result.get("operation_id") != operation
+                    or result.get("revision") != status.get("revision")
+                    or result.get("generation") != status.get("current_generation")):
+                return EXIT_PARTIAL, None, "committed operation not verified"
+        if rc == EXIT_PARTIAL and result.get("code") == "RECOVERY_PROBE_REQUIRED":
+            return verify_recovery(host, node, operation, probe, caller=caller)
+        if rc == 0 and (not success or result.get("ok") is not True or result.get("status") != "SUCCEEDED"
+                        or result.get("proxy_verification") != "CONFIRMED"
+                        or result.get("node_id") != node["node_id"]
+                        or result.get("instance_id") != tx_spec["expected_instance_id"]
+                        or result.get("generation") != tx_spec["expected_generation"] + 1
+                        or not result.get("users") or not result.get("revision")):
+            return EXIT_PARTIAL, None, "invalid confirmation receipt"
+        return rc, result, ""
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return EXIT_PARTIAL, None, "transaction interrupted; inspect node before retrying"
+
+
 def apply_plan(
     host: Any,
     plan_id: str,
     *,
     yes: bool = False,
     ssh_call: Optional[Callable[..., tuple[int, Optional[dict[str, Any]], str]]] = None,
+    proxy_probe: Any = None,
     lock_timeout: float = 0.2,
 ) -> tuple[int, dict[str, Any]]:
     """Execute an explicitly approved Plan with strict Precondition / PLAN_STALE enforcement."""
@@ -1758,6 +1972,14 @@ def apply_plan(
 
     try:
         with host.fleet_op_lock():
+            # Re-read under the lock, including when two callers raced after approval.
+            plan = load_plan(host, plan_id)
+            approval = plan["approval"]
+            if (not approval.get("approved") or approval.get("approved_plan_digest") != plan["plan_digest"]
+                    or not approval.get("attempt_id")):
+                return EXIT_ERROR, {"ok": False, "code": "APPROVAL_REQUIRED", "plan_id": plan_id}
+            if approval.get("expires_at", 0) <= time.time():
+                return _finish(EXIT_PLAN_STALE, "PLAN_STALE", {"status": "PLAN_STALE", "code": "APPROVAL_EXPIRED"})
             # Controller-side precondition re-check against live Workspace / Desired State
             _, ws_rev, ws_digest = _workspace_meta(host)
             registry = host.load_registry()
@@ -1781,8 +2003,6 @@ def apply_plan(
                 )
 
             node_by_id = {n["node_id"]: n for n in (registry.get("nodes") or [])}
-            dep_by_id = {d["node_id"]: d for d in desired["deployments"]}
-            users_by_tag = {u["tag"]: u for u in desired["users"]}
 
             # Group planned changes by node
             changes_by_node: dict[str, list[dict[str, Any]]] = {}
@@ -1807,6 +2027,8 @@ def apply_plan(
                             "PLAN_STALE",
                             {"status": "PLAN_STALE", "code": "PLAN_STALE", "detail": f"node {nid} removed"},
                         )
+                    if pre.get("credential_revision") != _credential_revision(host, node):
+                        return _finish(EXIT_PLAN_STALE, "PLAN_STALE", {"status": "PLAN_STALE", "code": "CREDENTIAL_CHANGED"})
                     pf = _remote_preflight(host, node, ssh_call=caller)
                     if not pf.get("ok"):
                         if pf.get("code") == "UNSUPPORTED":
@@ -1837,6 +2059,12 @@ def apply_plan(
                                 detail=f"missing capability {req_cap}",
                             )
                     sdoc = pf["status_doc"]
+                    if (pre.get("generation") != sdoc.get("current_generation")
+                            or pre.get("revision") != sdoc.get("revision")
+                            or pre.get("last_recovery_id") != sdoc.get("last_recovery_id")
+                            or pre.get("capabilities") != sorted(pf["capabilities"])):
+                        return _finish(EXIT_PLAN_STALE, "PLAN_STALE", {"status": "PLAN_STALE", "code": "PLAN_STALE",
+                                                                      "detail": "node generation, bundle or capabilities changed"})
                     if pre.get("node_id") and sdoc.get("node_id") != pre["node_id"]:
                         return _finish(
                             EXIT_PLAN_STALE,
@@ -1862,45 +2090,65 @@ def apply_plan(
                         )
                     preflights[nid] = sdoc
 
+                if proxy_probe is None:
+                    return EXIT_ERROR, {"ok": False, "status": "REFUSED", "code": "PROXY_PROBE_REQUIRED",
+                                        "detail": "supply --probe-profiles for all changed nodes"}
+                if hasattr(proxy_probe, "profiles"):
+                    for nid, delta in changes_by_node.items():
+                        node = node_by_id[nid]
+                        profile = proxy_probe.profiles.get(node["name"], {})
+                        expected = {ch["field"]: ch["to"] for ch in delta if ch["kind"] == "reconfigure"}
+                        before = preflights[nid]
+                        if (profile.get("node_id") != nid or not proxy_probe.sing_box or not proxy_probe.curl
+                                or profile["server_name"] != expected.get("reality_server_name", before["reality_server_name"])
+                                or profile["server_port"] != expected.get("port", before["port"])
+                                or _sha256_text(profile["server"]) != (
+                                    _sha256_text(expected["server"]) if "server" in expected else before["server_fingerprint"])
+                                or any(ch.get("tag") == profile["user_tag"] for ch in delta)):
+                            return EXIT_ERROR, {"ok": False, "status": "REFUSED", "code": "PROXY_PROBE_INVALID",
+                                                "node": node["name"]}
+                if approval["expires_at"] <= time.time():
+                    return _finish(EXIT_PLAN_STALE, "PLAN_STALE", {"status": "PLAN_STALE", "code": "APPROVAL_EXPIRED"})
+                # Durably consume before dispatch. Lost responses cannot authorize a second mutation.
+                approval["approved"] = False
+                approval["consumed_at"] = _utc_now()
+                plan["result"] = {"status": "EXECUTING", "applied": False}
+                _atomic_write_json(_plans_dir(host) / f"{plan_id}.json", plan)
                 # Execute atomic transaction on each target node
                 node_results: dict[str, Any] = {}
                 overall_rc = EXIT_OK
                 overall_status = "SUCCEEDED"
                 for nid in sorted(changes_by_node):
                     node = node_by_id[nid]
-                    dep = dep_by_id[nid]
                     pre = (plan.get("precondition") or {}).get(nid) or {}
                     n_changes = changes_by_node[nid]
 
                     tx_spec: dict[str, Any] = {
-                        "operation_id": plan_id,
+                        "operation_id": approval["attempt_id"],
+                        "confirmation_timeout": plan["confirmation_timeout"],
                         "expected_node_id": pre.get("node_id") or nid,
+                        "expected_generation": pre["generation"],
+                        "expected_revision": pre["revision"],
+                        "expected_recovery_id": pre["last_recovery_id"],
                     }
                     if pre.get("instance_id"):
                         tx_spec["expected_instance_id"] = pre["instance_id"]
                     if pre.get("config_nonsecret_sha256"):
                         tx_spec["expected_config_nonsecret_sha256"] = pre["config_nonsecret_sha256"]
 
-                    # User mutations (always keep owner + desired deployment tags + explicit removals)
-                    has_user_changes = any(
-                        c.get("kind") in ("add_user", "enable_user", "disable_user", "remove_extra_user")
-                        for c in n_changes
-                    )
-                    if has_user_changes:
-                        tx_users = []
-                        for tag in dep["user_tags"]:
-                            udef = users_by_tag.get(tag, {"tag": tag, "enabled": True})
-                            tx_users.append(
-                                {
-                                    "tag": tag,
-                                    "enabled": bool(udef.get("enabled", True)),
-                                    "display_name": udef.get("display_name") or tag,
-                                    "department": udef.get("department") or "",
-                                }
-                            )
-                        for ch in n_changes:
-                            if ch.get("kind") == "remove_extra_user":
-                                tx_users.append({"tag": ch["tag"], "enabled": False, "explicit_remove": True})
+                    # Send only the approved delta. Owner is an invariant, not an account to reissue.
+                    tx_users = [{"tag": "owner", "enabled": True}]
+                    for ch in n_changes:
+                        if ch["kind"] == "reconfigure":
+                            continue
+                        item = {"tag": ch["tag"], "enabled": ch["enabled"]}
+                        for key in ("user_id", "display_name", "department"):
+                            if key in ch:
+                                item[key] = ch[key]
+                        if ch["kind"] in ("revoke_user", "remove_extra_user"):
+                            item["explicit_remove"] = True
+                        tx_users.append(item)
+                    if len(tx_users) > 1:
                         tx_spec["users"] = tx_users
 
                     for ch in n_changes:
@@ -1910,16 +2158,13 @@ def apply_plan(
                                 tx_spec[field] = ch.get("to")
 
                     assert_secret_free(tx_spec, path=f"tx_spec.{nid}")
-                    rc_apply, tx_res, tx_err = caller(
-                        host,
-                        node,
-                        ["vcl", "config", "transaction", "apply", "--json", "--spec-json", _canonical_json(tx_spec)],
-                    )
+                    rc_apply, tx_res, tx_err = _apply_and_confirm(host, node, tx_spec, caller, proxy_probe)
                     if not isinstance(tx_res, dict):
-                        node_results[nid] = {"ok": False, "status": "FAILED", "detail": tx_err or "empty transaction response"}
-                        overall_rc = EXIT_ERROR
-                        overall_status = "FAILED"
-                        continue
+                        node_results[nid] = {"ok": False, "status": "PARTIAL", "operation_id": tx_spec["operation_id"],
+                                             "detail": tx_err or "empty transaction response"}
+                        overall_rc = EXIT_PARTIAL
+                        overall_status = "PARTIAL"
+                        break
 
                     node_results[nid] = tx_res
                     status = str(tx_res.get("status") or "")
@@ -1945,7 +2190,9 @@ def apply_plan(
                                     "server_fingerprint": pf.get("server_fingerprint"),
                                     "config_nonsecret_sha256": tx_res.get("active_config_nonsecret_sha256"),
                                     "generation": tx_res.get("generation") or pf.get("current_generation"),
-                                    "capabilities": pre.get("required_capabilities") or [CAP_DECLARATIVE_APPLY, CAP_RECONFIGURE],
+                                    "revision": pf["revision"],
+                                    "last_recovery_id": tx_spec["operation_id"],
+                                    "capabilities": pre["capabilities"],
                                     "users": pf.get("users") or [],
                                 },
                             )
@@ -1960,7 +2207,8 @@ def apply_plan(
                                 "server_fingerprint": tx_res.get("server_fingerprint") or preflights[nid].get("server_fingerprint"),
                                 "config_nonsecret_sha256": tx_res.get("config_nonsecret_sha256"),
                                 "generation": tx_res.get("generation"),
-                                "capabilities": pre.get("required_capabilities") or [CAP_DECLARATIVE_APPLY, CAP_RECONFIGURE],
+                                "revision": tx_res["revision"],
+                                "capabilities": pre["capabilities"],
                                 "users": tx_res.get("users") or [],
                             },
                         )
@@ -1968,6 +2216,11 @@ def apply_plan(
                     else:
                         overall_rc = EXIT_ERROR
                         overall_status = "FAILED"
+
+                    if overall_rc != EXIT_OK:
+                        if len(node_results) > 1:
+                            overall_rc, overall_status = EXIT_PARTIAL, "PARTIAL"
+                        break
 
                 result_doc = {
                     "status": overall_status,

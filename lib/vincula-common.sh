@@ -4,7 +4,7 @@
 
 # shellcheck shell=bash
 
-readonly VINCULA_COMMON_VERSION="0.5.5"
+readonly VINCULA_COMMON_VERSION="0.6.0"
 
 # Preserve the old Python stdin-script calling convention while sending its
 # arguments through a pipe. Credential UUIDs/URIs must not appear in child argv.

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Managed-By: vincula
-# Vincula-Version: 0.5.5
+# Vincula-Version: 0.6.0
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly VINCULA_VERSION="0.5.5"
+readonly VINCULA_VERSION="0.6.0"
 readonly STATE_DIR="${VCL_STATE_DIR:-/etc/vincula}"
 readonly SETTINGS_FILE="${STATE_DIR}/config.toml"
 readonly STATE_FILE="${STATE_DIR}/state.json"
@@ -171,7 +171,7 @@ Usage:
                         In-place upgrade checkpoint via helper (staged on apply)
   vcl upgrade rollback DIR [--verify-only] [--json]
                         Roll back to an upgrade checkpoint; fail-closed on services
-  vcl config transaction status|recover|apply [--json] [...]
+  vcl config transaction status|recover|apply|confirm|abort|confirm-recovery [--json] [...]
                         Transactional config / LKG generation management (declarative-apply/v1)
   vcl reconfigure [--port PORT] [--reality-server-name HOST] [--server HOST] [--json]
                         R-03 typed reconfiguration using LKG transaction
@@ -1032,7 +1032,7 @@ PY
 
 cmd_config() {
   local sub=${1:-}
-  [[ "$sub" == "transaction" ]] || die "usage: vcl config transaction status|recover|apply [...]"
+  [[ "$sub" == "transaction" ]] || die "usage: vcl config transaction status|recover|apply|confirm|abort|confirm-recovery [...]"
   shift
   local tx_py
   tx_py=$(_resolve_lib_py "config_transaction.py" "$CONFIG_TRANSACTION_PY") || die "config_transaction helper is missing."
@@ -1041,12 +1041,12 @@ cmd_config() {
     status)
       python3 -B "$tx_py" "$@"
       ;;
-    recover|apply)
+    recover|apply|confirm|abort|expire|confirm-recovery)
       acquire_vincula_op_lock
       python3 -B "$tx_py" "$@"
       ;;
     *)
-      die "usage: vcl config transaction status|recover|apply [...]"
+      die "usage: vcl config transaction status|recover|apply|confirm|abort|confirm-recovery [...]"
       ;;
   esac
 }
@@ -1796,6 +1796,12 @@ user_mutation_apply() {
   printf '✓ user registry updated\n'
 }
 
+acquire_user_mutation_lock() {
+  acquire_vincula_op_lock
+  local tx_dir=${VCL_TX_DIR:-$VAR_LIB_VINCULA/transactions}
+  [[ ! -e "$tx_dir/active_txn.json" ]] || die "Pending configuration transaction. Confirm or recover before changing users."
+}
+
 cmd_user_add() {
   local tag=$1
   shift
@@ -1847,7 +1853,7 @@ PY
   [[ -n "$display_name" ]] || display_name=$tag
   is_valid_user_metadata "$display_name" || emit_user_add_error invalid_display_name "invalid display_name."
   is_valid_user_metadata "$department" || emit_user_add_error invalid_department "invalid department."
-  acquire_vincula_op_lock
+  acquire_user_mutation_lock
   local node_id uuid staged_dir staged_users credential_id vless_uri mutate_err mutate_rc
   node_id=$(node_id_from_settings)
   uuid=$("$BINARY_PATH" generate uuid)
@@ -1941,7 +1947,7 @@ cmd_user_set() {
   done
   is_valid_user_tag "$tag" || die "invalid user tag: ${tag}."
   (( set_display || set_department )) || die "user set: require --display-name and/or --department."
-  acquire_vincula_op_lock
+  acquire_user_mutation_lock
   local cur_display cur_dept staged_dir staged_users
   cur_display=$(users_registry_field "$USERS_FILE" "$tag" display_name)
   cur_dept=$(users_registry_field "$USERS_FILE" "$tag" department)
@@ -2036,7 +2042,7 @@ cmd_user_disable() {
   parse_user_optional_json disable "$@" && as_json=1
   is_valid_user_tag "$tag" || die "invalid user tag: ${tag}."
   local staged_dir staged_users
-  acquire_vincula_op_lock
+  acquire_user_mutation_lock
   USER_MUTATION_BACKUP=""
   backup_user_mutation
   staged_dir=$(mktemp -d /tmp/vincula-user.XXXXXXXX)
@@ -2062,7 +2068,7 @@ cmd_user_enable() {
   parse_user_optional_json enable "$@" && as_json=1
   is_valid_user_tag "$tag" || die "invalid user tag: ${tag}."
   local staged_dir staged_users
-  acquire_vincula_op_lock
+  acquire_user_mutation_lock
   USER_MUTATION_BACKUP=""
   backup_user_mutation
   staged_dir=$(mktemp -d /tmp/vincula-user.XXXXXXXX)
@@ -2088,7 +2094,7 @@ cmd_user_rotate() {
   parse_user_optional_json rotate "$@" && as_json=1
   is_valid_user_tag "$tag" || die "invalid user tag: ${tag}."
   local node_id uuid staged_dir staged_users credential_id vless_uri
-  acquire_vincula_op_lock
+  acquire_user_mutation_lock
   node_id=$(node_id_from_settings)
   uuid=$("$BINARY_PATH" generate uuid)
   [[ "$uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "generated UUID is invalid."
@@ -2198,7 +2204,7 @@ cmd_user_import() {
     return
   fi
 
-  acquire_vincula_op_lock
+  acquire_user_mutation_lock
   local staged_dir staged_users cred_tmp="" cred_keep=""
   USER_MUTATION_BACKUP=""
   backup_user_mutation

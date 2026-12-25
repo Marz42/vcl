@@ -2,7 +2,9 @@
 
 Vincula 是一套面向自管 VPS 的代理部署与运维工具。它用 sing-box 提供代理服务，用工作站上的 Controller 集中管理节点和用户，并提供健康监测、故障诊断与近似流量审计。
 
-**当前基线为 0.5.5。** Node 与 Controller 的配套版本已通过 H05，并经 [PR #15](https://github.com/Marz42/vcl/pull/15) 合入 `main`（`9cab4ac`）。该次合并未创建版本标签或 GitHub Release。实机范围、连续跑测及已知限制见 [0.5.5 验收记录](docs/evidence/0.5.5/HUMAN_ACCEPTANCE.md)。
+**已验收的第一代基线为 0.5.5。** Node 与 Controller 的配套版本已通过 H05，并经 [PR #15](https://github.com/Marz42/vcl/pull/15) 合入 `main`（`9cab4ac`）。该次合并未创建版本标签或 GitHub Release。实机范围、连续跑测及已知限制见 [0.5.5 验收记录](docs/evidence/0.5.5/HUMAN_ACCEPTANCE.md)。
+
+**此分支正在实施 [0.6.0 第二代基线](docs/specs/V0.6.0_Spec.md)，尚未通过实机验收。** 运行 `vcl-fleet version --json` 可查看开发构建标识 `0.6.0-dev.1`。使用独立 Workspace 和空白测试节点。安装器拒绝从旧版直接升级或沿用旧 URI。新装的 REALITY SNI 默认为 `www.apple.com`，可通过 `node provision --sni` 或 `VCL_REALITY_HOST` 明确指定 `aws.amazon.com`、`www.cisco.com` 等目标。候选域名在各 VPS 上的兼容性待测。不要在现有 Fleet 上试装。
 
 ## 功能概览
 
@@ -36,9 +38,13 @@ flowchart LR
 
 ## 快速开始
 
+此分支的操作步骤面向隔离测试环境。完整操作、探针准备和失败处置见 [0.6.0-dev.1 测试手册](docs/operations/0.6.0-dev.md)，已执行的项目见 [F06-03 离线记录](docs/evidence/0.6.0/F06-03_SECOND_GENERATION.md)。
+
 ### 1. 准备 Controller 制品
 
 使用可信渠道提供的同版本 `vincula-controller-<version>.zip`，或按下方「开发与测试」从指定提交构建。先用独立可信的 SHA-256 核对 ZIP，再用包内 `controller.lock` 核对解压内容。在有 `sha256sum` 的环境中，可用配套的 `.zip.sha256` 校验文件运行 `sha256sum -c`。
+
+Node 制品为 `vincula-node-<version>.tar.gz`。使用 `vincula-bootstrap.sh` 部署时，生产环境需从独立可信渠道固定 `RELEASE_SHA256`。仅从归档同一来源取得的校验文件只能发现传输损坏。
 
 以下示例在解压目录中执行。Windows 使用 `bin\vcl-fleet.cmd`，路径与命令示例见[用户手册](docs/user-guide.md)。
 
@@ -47,26 +53,30 @@ flowchart LR
 从 VPS 控制台等可信渠道核对 SSH 主机指纹。将示例中的 SSH 地址、主机指纹、客户端连接地址和本地密钥路径换成自己的值。部署需要远端 root 或可用的非交互 sudo。
 
 ```bash
-python3 bin/vcl-fleet version
-python3 bin/vcl-fleet init
+export VCL_FLEET_HOME="$HOME/vcl-060-test"
+python3 bin/vcl-fleet version --json
+python3 bin/vcl-fleet workspace init
 python3 bin/vcl-fleet node provision myvps \
   --host 203.0.113.10 \
   --host-key 'SHA256:REPLACE_WITH_VERIFIED_FINGERPRINT' \
   --identity-file "$HOME/.ssh/vincula-admin" \
-  --server proxy.example.com
+  --observe-identity-file "$HOME/.ssh/vincula-observe" \
+  --server 203.0.113.10
 ```
 
-已有 Vincula 节点用 `node adopt` 接管。仅预登记时用 `node register`，连接后验证身份与状态。
+已有配套第二代节点可用 `node adopt` 接管。仅预登记时用 `node register`，连接后验证身份与状态。
 
-### 3. 开通用户并查看状态
+### 3. 建立期望状态并审阅首次变更
+
+先按[测试手册](docs/operations/0.6.0-dev.md)开通专用探针账户并验证代理，再执行下列命令。最后一条只生成计划。先核对实例、用户范围和重启影响，再批准和执行。
 
 ```bash
-python3 bin/vcl-fleet user add alice --node myvps
-python3 bin/vcl-fleet sync --full
-python3 bin/vcl-fleet status
+python3 bin/vcl-fleet desired migrate --refresh --json
+python3 bin/vcl-fleet desired set-user alice --nodes myvps
+python3 bin/vcl-fleet plan --refresh --json
 ```
 
-在私有终端用 `python3 bin/vcl-fleet user link alice --node myvps` 读取客户端连接 URI。该 URI 含访问凭据。运行 `python3 bin/vcl-fleet ui` 可查看本机仪表盘。启用定期监控前，按[观测手册](docs/operations/monitoring-runbook.md)配置专用 observer 身份。
+变更生效后，在私有终端用 `python3 bin/vcl-fleet user link alice --node myvps` 读取客户端连接 URI。该 URI 含访问凭据。运行 `python3 bin/vcl-fleet ui` 可查看本机仪表盘。
 
 ## 安全与计量
 
@@ -79,7 +89,7 @@ python3 bin/vcl-fleet status
 | 阶段 | 目标 |
 | --- | --- |
 | **0.5.5 · 已验收** | 受限观测、健康与漂移诊断、schema-5 账本和节点升级恢复 |
-| **0.6.x · 开工规格** | 受控配置变更与回滚、告警、逐用户流量规则和 SOCKS5 出口 |
+| **0.6.x · 规划与开发中** | 0.6.0 起建立第二代长期维护基线，保障原客户端升级可用、逐用户访问策略、用量告警与恢复。独立出口及硬限速延期 |
 | **0.7.x · 规划** | 自管静态两跳、链路观测、人工批准的主备切换、路径去重计量 |
 | **0.8.x 及以后 · 展望** | 按意图推荐路径、有限自动化、长期维护与恢复 |
 
@@ -107,4 +117,6 @@ bash scripts/build-release.sh
 bash scripts/build-controller.sh
 ```
 
-`build-release.sh` 会更新节点发布清单。Controller ZIP 可独立解压使用，包含配套 Node payload。构建与兼容性检查见 [CI 配置](.github/workflows/ci.yml)。
+`build-release.sh` 会核验源码的发布清单，遇到不一致时停止。确实修改了 Node 交付文件时，先运行 `bash scripts/gen-release-lock.sh` 并审阅清单差异。Controller ZIP 可独立解压使用，包含配套 Node payload。构建与兼容性检查见 [CI 配置](.github/workflows/ci.yml)。
+
+早期版本归档见 [0.3.1 发布检查](docs/release-readiness-0.3.1.md) 和 [0.3.1 已知问题](docs/known-issues-0.3.1.md)。

@@ -104,13 +104,11 @@ class ObserverTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             fleet.node_identity_file_for_class({"observe_ssh_user": "vincula-observer", "identity_file": "/admin-key"}, "observe")
 
-    def test_upgrade_allowlist_includes_previous_minor_patch_only(self):
+    def test_generation_boundary(self):
         upgrade = load("upgrade_minor_test", "lib/node_upgrade.py")
-        for source in ("0.3.1", "0.3.2", "0.5.0", "0.5.1", "0.5.2", "0.5.3"):
-            self.assertTrue(upgrade.is_upgrade_allowed(source, "0.5.5"))
-        self.assertTrue(upgrade.is_upgrade_allowed("0.5.5", "0.5.5"))  # Already current: SKIPPED.
-        for source in ("0.6.0", "unknown", "0.4.0"):
-            self.assertFalse(upgrade.is_upgrade_allowed(source, "0.5.5"))
+        for source in ("0.3.1", "0.3.2", "0.5.0", "0.5.1", "0.5.2", "0.5.3", "0.5.5", "unknown", "0.6.1"):
+            self.assertFalse(upgrade.is_upgrade_allowed(source, "0.6.0"))
+        self.assertTrue(upgrade.is_upgrade_allowed("0.6.0", "0.6.0"))  # SKIPPED only
 
 
 if __name__ == "__main__":

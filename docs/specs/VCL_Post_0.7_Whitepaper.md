@@ -3,8 +3,8 @@
 > **文档性质：** 长期架构白皮书（Forward-Looking Architecture Whitepaper）
 > **适用范围：** VCL `0.8.x` → `0.9.x` → `1.0+`（以 `0.5.5`、`0.6.x`、`0.7.x` 收口为前提）
 > **制定日期：** 2026-11-17
-> **修订日期：** 2026-11-19
-> **前置基线：** [0.5.x–0.7.x Master SPEC](VCL_0.5-0.7_Master_SPEC.md) · [0.6.x 开发规格与可行性研究](V0.6.x_SPEC.md) · [实施与验收方案](../plans/VCL_0.5-0.7_Implementation_Plan.md)
+> **修订日期：** 2026-12-24（同步第二代维护范围）
+> **前置基线：** [0.5.x–0.7.x Master SPEC](VCL_0.5-0.7_Master_SPEC.md) · [0.6.x 第二代长期维护规格](V0.6.x_SPEC.md) · [实施与验收方案](../plans/VCL_0.5-0.7_Implementation_Plan.md)
 
 ---
 
@@ -20,10 +20,9 @@
        └─ 能力协商、受限 Observer、非 root accountd、Schema-5 独立日留存账本、
           健康状态机、真实 HTTPS 代理探针、14 类 Findings、Inspect/Drift、本地时间轴
 
-0.6.x  Declarative Controller & Reliable Operations
-       └─ SSH 三层闭环底座、Desired vs Observed Diff、PLAN_STALE 与 LKG 事务、
-          R-03 受管重配置、Alerting 与 Finding 噪声治理、Traffic Policy v0.1、
-          逐用户 Egress、归档/修剪与 Fleet Doctor；逐用户 QoS 取决于研究
+0.6.x  第二代长期维护
+       └─ 新装和原客户端基线、混合版本升级、用户访问策略、
+          Steam 阻断、用量告警、归档恢复与 Fleet Doctor
 
 0.7.x  Programmable Static Data Plane
        └─ Node Roles (entry/transit/egress)、Transit Principal & ACL、
@@ -31,7 +30,7 @@
           主备就绪度、人工批准切换、Entry 权威去重计量
 ```
 
-`0.6.x` 先交付声明式变更、Traffic Policy v0.1 和逐用户出口。外部 SOCKS5 首版以 TCP/HTTPS、约定的 DNS 和出口隔离为必需能力，UDP/QUIC 逐项实测。若 QoS 研究无法证明用户隔离，可以明确延期。H06 前可在隔离环境做两跳选型与会话实验，H06 通过后正式集成。
+`0.6.0` 从新装开始长期维护。H06 要求原客户端连续性、升级恢复、逐用户规则、用量告警和长期运行。外部 SOCKS5、硬限速和自动停号明确延期。H06 后才正式集成跨节点路径。下文远景涉及的延期能力须单独重开和验证。
 
 `0.7.x` 的链路故障产生切换建议。操作者批准指定用户与目标路径后，可以立即执行，也可以限时等待该用户空闲后执行。等待期间若观测未知则继续等待，到期撤销。执行可中断目标用户的旧会话，逐用户操作应保持其他用户可用。路径选择与换回均由操作者批准。
 
@@ -180,7 +179,7 @@ $$
 Observation (0.5/0.7)
     │  telemetry / proxy probe / link probe / audit health
     ▼
-Finding & Correlation (0.5.2 / 0.6.1)
+Finding & Correlation (0.5.2 / 0.6.3)
     │  hysteresis 过滤瞬间抖动，排除 maintenance window
     ▼
 Automation Policy Match (0.9)
@@ -289,7 +288,7 @@ Automated Operation Plan (0.6.0)
 | 阶段 | 核心定位 | 强制前置门禁 | 标志性突破 |
 | --- | --- | --- | --- |
 | **0.5.x** | Observable Appliance | [H05 已签署](../evidence/0.5.5/HUMAN_ACCEPTANCE.md)，24h 连续窗口含 6/7 实机，另有 10 模拟节点 / 2h | 可信观测事实、Schema-5 账本、独立 Observer、大库兼容 |
-| **0.6.x** | Declarative Controller | **H06** 含 SSH、Policy/Egress、维护和 24h soak。QoS 实测通过或记录延期 | Desired/Diff/LKG 事务、R-03、Traffic Policy v0.1、Egress 隔离 |
+| **0.6.x** | 第二代长期维护 | **H06** 覆盖原客户端、升级恢复、逐用户策略与 24h 运行 | 可信变更、Steam 阻断、预算告警、长期运维 |
 | **0.7.x** | Programmable Data Plane | **H07** 含 Transport ADR、静态两跳、切换影响和去重对账 | Transit ACL、2-Hop 编译、Link Probe、人工批准切换、Entry 权威计量 |
 | **0.8.x** | Intent Traffic Engineering | H07 PASS + TE 仿真/抗震荡基准矩阵 | 北向路由意图、多维效用评分、非对称抗震荡切换、应用感知 TE |
 | **0.9.x** | Guardrailed Automation | 0.8.x 评分稳定性验证 + 六大护栏故障注入矩阵 | 分级自治模式、爆炸半径/令牌桶熔断、因果审计账本、自愈闭环 |

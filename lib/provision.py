@@ -52,7 +52,8 @@ PrivilegeMode = Literal["root", "sudo"]
 # D51: pin the carried Node payload independently of its mutable manifest.
 # The standalone Controller has no vincula.sh; build-controller verifies this
 # locked source constant against the canonical Node version before packaging.
-NODE_PAYLOAD_VERSION = "0.5.5"
+NODE_PAYLOAD_VERSION = "0.6.0"
+NODE_PAYLOAD_BUILD_ID = "0.6.0-dev.1"
 NODE_TARBALL_NAME = f"vincula-node-{NODE_PAYLOAD_VERSION}.tar.gz"
 NODE_SHA256_NAME = NODE_TARBALL_NAME + ".sha256"
 MANIFEST_NAME = "payload-manifest.json"
@@ -61,7 +62,7 @@ IO_CHUNK = 1024 * 1024
 # Bootstrap (apt/python3) must not be required before this directory exists.
 REMOTE_STAGE_PREFIX = "vincula-provision."
 REMOTE_STAGE_DIR = "/tmp"
-DEFAULT_REALITY_HOST = "www.cloudflare.com"
+DEFAULT_REALITY_HOST = "www.apple.com"
 INSTALL_TIMEOUT_SECONDS = 600.0
 DEFAULT_HEARTBEAT_SECONDS = 20.0
 # Keep a tail of installer stdout/stderr (drain the rest so the pipe cannot block).
@@ -310,6 +311,7 @@ def installer_remote_argv(
     privilege_mode: PrivilegeMode,
     vcl_server: Optional[str],
     vcl_port: Optional[int] = None,
+    reality_host: Optional[str] = None,
     legacy_uri_remote: Optional[str] = None,
     legacy_key_remote: Optional[str] = None,
     legacy_user_tag: Optional[str] = None,
@@ -336,6 +338,9 @@ def installer_remote_argv(
     vcl = (vcl_server or "").strip()
     if vcl:
         env_assigns.append(f"VCL_SERVER={vcl}")
+    # Only fresh provision passes a target. Upgrades retain the installed value.
+    if reality_host is not None:
+        env_assigns.append(f"VCL_REALITY_HOST={validate_reality_host(reality_host)}")
     if vcl_port is not None:
         env_assigns.append(f"VCL_PORT={int(vcl_port)}")
     try:
@@ -566,6 +571,9 @@ def verify_local_payload(resolved: dict[str, Path]) -> dict[str, Any]:
             f"node_payload_version {npv!r} != pinned {NODE_PAYLOAD_VERSION!r}; "
             "refusing install"
         )
+    if (manifest.get("controller_version") != NODE_PAYLOAD_VERSION
+            or manifest.get("build_id") != NODE_PAYLOAD_BUILD_ID):
+        host.die("incompatible or unmarked Controller/Node development build")
     return manifest
 
 
@@ -603,10 +611,20 @@ def validate_manifest_for_target(
         )
 
 
-def select_reality_host() -> str:
-    """Installer-consistent REALITY target (``VCL_REALITY_HOST`` or default)."""
-    raw = os.environ.get("VCL_REALITY_HOST", "").strip()
-    return raw or DEFAULT_REALITY_HOST
+def validate_reality_host(host: str) -> str:
+    labels = host.split(".")
+    if (len(host) > 253 or len(labels) < 2 or labels[-1].isdigit()
+            or any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                   for label in labels) or host.lower() == "www.microsoft.com"):
+        raise ValueError("invalid or incompatible REALITY target; use a DNS hostname without scheme, port or path")
+    return host
+
+
+def select_reality_host(requested: Optional[str] = None) -> str:
+    env = os.environ.get("VCL_REALITY_HOST")
+    if requested is not None and env is not None and requested != env:
+        raise ValueError("--sni conflicts with VCL_REALITY_HOST")
+    return validate_reality_host(requested if requested is not None else env if env is not None else DEFAULT_REALITY_HOST)
 
 
 def _remote_stage_paths(remote_stage: str) -> dict[str, str]:
@@ -771,6 +789,7 @@ def unpack_and_run_installer(
     extra: Optional[list[str]] = None,
     vcl_server: Optional[str] = None,
     vcl_port: Optional[int] = None,
+    reality_host: Optional[str] = None,
     privilege_mode: PrivilegeMode = "root",
     remote_stage: str,
     legacy_uri_remote: Optional[str] = None,
@@ -805,6 +824,7 @@ def unpack_and_run_installer(
         privilege_mode=privilege_mode,
         vcl_server=vcl_server,
         vcl_port=vcl_port,
+        reality_host=reality_host,
         legacy_uri_remote=legacy_uri_remote,
         legacy_key_remote=legacy_key_remote,
         legacy_user_tag=legacy_user_tag,
@@ -1050,6 +1070,7 @@ def run_provision(
     observe_agent_fingerprint: Optional[str] = None,
     observe_ssh_user: Optional[str] = None,
     vcl_server: Optional[str] = None,
+    reality_host: Optional[str] = None,
     skip_preflight: bool = False,
     skip_sync: bool = False,
     legacy_uri_file: Optional[str] = None,
@@ -1065,42 +1086,17 @@ def run_provision(
     Initial sync is always ``sync --full`` (D25), never bare ``sync``.
     ``skip_sync=True`` skips the post-commit ``sync --full`` (``--no-sync``).
 
-    Legacy seed (0.4.5): all three ``legacy_*`` args must be set together.
-    Secrets stay in local files → SCP path-only → remote staging 0600.
+    First-generation credentials cannot seed a second-generation installation.
     """
     host = _require_host()
     if vcl_server is None:
         vcl_server = os.environ.get("VCL_SERVER")
-
-    legacy_flags = (
-        legacy_uri_file,
-        legacy_private_key_file,
-        legacy_user_tag,
-    )
-    legacy_set = sum(1 for x in legacy_flags if (x or "").strip())
-    if legacy_set not in (0, 3):
-        host.die(
-            "legacy seed requires --legacy-vless-uri-file, "
-            "--legacy-reality-private-key-file, and --legacy-user-tag together"
-        )
-
-    legacy_seed = None
-    reality_host = select_reality_host()
-    if legacy_set == 3:
-        try:
-            # Install listen port comes from the URI (preserve old client port).
-            legacy_seed = load_legacy_seed(
-                uri_file=Path(str(legacy_uri_file)),
-                private_key_file=Path(str(legacy_private_key_file)),
-                user_tag=str(legacy_user_tag),
-                advertised_server=(vcl_server or "").strip() or None,
-                install_port=None,
-            )
-        except LegacySeedError as exc:
-            host.die(f"legacy seed refused: {exc}")
-        reality_host = legacy_seed.sni
-        vcl_server = legacy_seed.server
-        vcl_port = int(legacy_seed.port)
+    if any(value is not None for value in (legacy_uri_file, legacy_private_key_file, legacy_user_tag)):
+        host.die("UNSUPPORTED: legacy seed is not supported in 0.6.0")
+    try:
+        reality_host = select_reality_host(reality_host)
+    except ValueError as exc:
+        host.die(str(exc))
 
     resolved = resolve_node_payload()
     manifest = verify_local_payload(resolved)
@@ -1175,9 +1171,6 @@ def run_provision(
         identity_file=identity_file,
         extra=extra,
     )
-    legacy_uri_remote: Optional[str] = None
-    legacy_key_remote: Optional[str] = None
-    legacy_tag: Optional[str] = None
     try:
         upload_and_verify_remote_payload(
             resolved,
@@ -1188,33 +1181,6 @@ def run_provision(
             extra=extra,
             remote_stage=remote_stage,
         )
-        if legacy_seed is not None:
-            _progress("upload-legacy-seed")
-            node = _ssh_node_dict(ssh_host, ssh_user, ssh_port, identity_file)
-            legacy_uri_remote = f"{remote_stage}/{LEGACY_URI_REMOTE}"
-            legacy_key_remote = f"{remote_stage}/{LEGACY_KEY_REMOTE}"
-            host.scp_push(
-                node, Path(legacy_seed.uri_path), legacy_uri_remote, extra=extra
-            )
-            host.scp_push(
-                node,
-                Path(legacy_seed.private_key_path),
-                legacy_key_remote,
-                extra=extra,
-            )
-            _harden_remote_legacy_secrets(
-                ssh_host=ssh_host,
-                ssh_user=ssh_user,
-                ssh_port=ssh_port,
-                identity_file=identity_file,
-                extra=extra,
-                privilege_mode=privilege_mode,
-                uri_remote=legacy_uri_remote,
-                key_remote=legacy_key_remote,
-            )
-            legacy_tag = legacy_seed.user_tag
-
-        _progress("install")
         unpack_and_run_installer(
             ssh_host=ssh_host,
             ssh_user=ssh_user,
@@ -1222,12 +1188,10 @@ def run_provision(
             identity_file=identity_file,
             extra=extra,
             vcl_server=vcl_server,
-            vcl_port=int(vcl_port) if legacy_seed is not None else None,
+            vcl_port=int(vcl_port) if vcl_port != 443 else None,
+            reality_host=reality_host,
             privilege_mode=privilege_mode,
             remote_stage=remote_stage,
-            legacy_uri_remote=legacy_uri_remote,
-            legacy_key_remote=legacy_key_remote,
-            legacy_user_tag=legacy_tag,
         )
 
         _progress("verify")
@@ -1264,6 +1228,8 @@ def run_provision(
             )
             host.die(f"remote vcl identity failed: {detail}")
         ident = host.parse_identity_json(ident_proc.stdout or "")
+        if ident.get("vincula_version") != NODE_PAYLOAD_VERSION or not ident.get("instance_id"):
+            host.die("UNSUPPORTED: unexpected Node version or missing instance after installation")
         node_id = ident["node_id"]
 
         # F7-3: identity_file is for SSH; registry stores path only in legacy home.
@@ -1334,10 +1300,7 @@ def run_provision(
             }
 
         result: dict[str, Any] = {"ok": True, "node_id": node_id}
-        if legacy_seed is not None:
-            result["legacy_seed"] = True
-            result["legacy_user_tag"] = legacy_seed.user_tag
-            result["node_version"] = NODE_PAYLOAD_VERSION
+        result["reality_server_name"] = reality_host
 
         if skip_sync:
             return result
@@ -1355,10 +1318,7 @@ def run_provision(
                 "sync": sync_doc,
                 "remedy": f"vcl-fleet sync --full --node {name}",
             }
-            if legacy_seed is not None:
-                out["legacy_seed"] = True
-                out["legacy_user_tag"] = legacy_seed.user_tag
-                out["node_version"] = NODE_PAYLOAD_VERSION
+            out["reality_server_name"] = reality_host
             return out
         result["sync"] = sync_doc
         return result
@@ -1452,6 +1412,7 @@ def run_provision_preflight(
     if _host is None:
         raise RuntimeError("provision.bind(host) required before run_provision_preflight")
 
+    reality_host = select_reality_host() if reality_host is None else validate_reality_host(reality_host)
     skip_set = set(skip or ())
     if vcl_server is None:
         vcl_server = os.environ.get("VCL_SERVER")
@@ -1929,7 +1890,7 @@ def run_provision_preflight(
         add(_skipped("public_ip"))
 
     if want("reality"):
-        rh = (reality_host or select_reality_host()).strip()
+        rh = reality_host
         if not rh:
             add(_skipped("reality", "reality_host not configured"))
         else:

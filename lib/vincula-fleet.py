@@ -40,11 +40,12 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Sequence
 
-VCL_FLEET_VERSION = "0.5.5"
+VCL_FLEET_VERSION = "0.6.0"
+VCL_FLEET_BUILD_ID = "0.6.0-dev.1"
 FLEET_REGISTRY_SCHEMA_VERSION = 2
 FLEET_SCHEMA_VERSIONS_READ = (1, 2)
 FLEET_CACHE_SCHEMA_VERSION = 5
-WORKSPACE_SCHEMA_VERSION = 1
+WORKSPACE_SCHEMA_VERSION = 2
 AUDIT_ARCHIVE_SCHEMA_VERSION = 1
 TELEMETRY_SCHEMA_VERSION = 1
 FLEET_SCHEMA_VERSION = FLEET_REGISTRY_SCHEMA_VERSION
@@ -2517,6 +2518,8 @@ def sync_node_observer(
     if obs_user == "root":
         _fail("observe user cannot be root")
 
+    if not _compatible_write_target(node, extra=extra):
+        _fail("UNSUPPORTED: observer install requires the paired Node and matching identity")
     admin_identity = node_identity_file_for_class(node, "admin")
     port = int(node.get("ssh_port") or 22)
     extra_opts = list(extra or [])
@@ -2906,6 +2909,8 @@ def cmd_node_adopt(args: argparse.Namespace) -> int:
             )
         die(f"SSH failed for {ssh_user}@{ssh_host}: {detail}")
     ident = parse_identity_json(proc.stdout)
+    if ident.get("vincula_version") != VCL_FLEET_VERSION or not ident.get("instance_id"):
+        die("UNSUPPORTED: adopt requires a paired second-generation Node with an instance identity")
     node_id = ident["node_id"]
     want_id = getattr(args, "node_id", None)
     if want_id and want_id != node_id:
@@ -2984,7 +2989,9 @@ def cmd_node_add(args: argparse.Namespace) -> int:
 
 @with_fleet_op_lock
 def cmd_node_provision(args: argparse.Namespace) -> int:
-    """Fresh VPS install+verify+register via lib/provision.py (D33/D35)."""
+    """Install on a fresh VPS, verify, then register."""
+    if any(getattr(args, flag, None) is not None for flag in ("legacy_uri_file", "legacy_private_key_file", "legacy_user_tag")):
+        die("UNSUPPORTED: legacy seed is not supported in 0.6.0")
     ssh_host, ssh_user, ssh_port = parse_ssh_target(args.host, args.user, args.port)
     admin_kind, admin_val, _reg_identity = _resolve_admin_source_args(args)
     obs_kind, obs_val, obs_user = _resolve_observe_source_args(args)
@@ -3011,15 +3018,6 @@ def cmd_node_provision(args: argparse.Namespace) -> int:
     vcl = _optional_text(getattr(args, "vcl_server", None)) or os.environ.get(
         "VCL_SERVER"
     )
-    legacy_uri = _optional_text(getattr(args, "legacy_uri_file", None))
-    legacy_key = _optional_text(getattr(args, "legacy_private_key_file", None))
-    legacy_tag = _optional_text(getattr(args, "legacy_user_tag", None))
-    legacy_n = sum(1 for x in (legacy_uri, legacy_key, legacy_tag) if x)
-    if legacy_n not in (0, 3):
-        die(
-            "legacy seed requires --legacy-vless-uri-file, "
-            "--legacy-reality-private-key-file, and --legacy-user-tag together"
-        )
     with _ssh_identity_for_admin_source(admin_kind, admin_val) as ssh_identity:
         # identity_file is the SSH path; run_provision commits F7-3 correctly when
         # admin_credential_ref is set (plan's reg_identity-only pass would drop -i).
@@ -3038,10 +3036,8 @@ def cmd_node_provision(args: argparse.Namespace) -> int:
             observe_agent_fingerprint=obs_agent_fp,
             observe_ssh_user=obs_user,
             vcl_server=vcl,
+            reality_host=getattr(args, "sni", None),
             skip_sync=bool(getattr(args, "no_sync", False)),
-            legacy_uri_file=legacy_uri,
-            legacy_private_key_file=legacy_key,
-            legacy_user_tag=legacy_tag,
         )
     if getattr(args, "as_json", False):
         sys.stdout.write(json.dumps(doc, indent=2) + "\n")
@@ -3813,6 +3809,8 @@ def cmd_node_replace(args: argparse.Namespace) -> int:
             f"cannot replace {args.name}: backup source_node_id {source_id} "
             f"does not match registry {node['node_id']}"
         )
+    if verified.get("vincula_version") != VCL_FLEET_VERSION:
+        die("UNSUPPORTED: node replace requires a verified same-generation backup")
     if from_backup:
         append_operation_journal(
             operation="backup",
@@ -4037,7 +4035,7 @@ def cmd_node_replace(args: argparse.Namespace) -> int:
             ssh_host=new_host,
             reissue_csv=reissue_csv,
             state=OP_SUCCESS,
-            observe_ref=observe_ref,
+            observe_ref=stored.get("observe_credential_ref"),
         ),
         as_json,
     )
@@ -4522,6 +4520,18 @@ def _stdout_json(proc: subprocess.CompletedProcess[str]) -> Optional[Any]:
         return None
 
 
+def _compatible_write_target(node: dict[str, Any], *, extra: Optional[list[str]] = None) -> bool:
+    """Read-only fences for imperative admin paths, before any remote mutation."""
+    state, identity, _ = ssh_remote_json(node, ["vcl", "identity", "--json"], extra=extra, require_exit_0=True)
+    if (state != "OK" or not identity or identity.get("node_id") != node.get("node_id")
+            or not identity.get("instance_id") or identity.get("vincula_version") != VCL_FLEET_VERSION):
+        return False
+    state, caps, _ = ssh_remote_json(node, ["vcl", "capabilities", "--json"], extra=extra, require_exit_0=True)
+    return bool(state == "OK" and caps and caps.get("schema") == "capabilities/v1"
+                and caps.get("node_version") == VCL_FLEET_VERSION
+                and isinstance(caps.get("capabilities"), list) and "declarative-apply/v1" in caps["capabilities"])
+
+
 def ssh_remote_json(
     node: dict[str, Any],
     remote_cmd: list[str],
@@ -4574,6 +4584,11 @@ def ssh_remote_json(
             None,
             load_ssh_transport_module().operator_failure_text(classified),
         )
+    if (remote_cmd[:3] == ["vcl", "backup", "create"]
+            or (remote_cmd[:2] == ["vcl", "user"] and len(remote_cmd) >= 3
+                and remote_cmd[2] in ("add", "enable", "disable", "rotate", "set", "remove", "import"))):
+        if credential_class != "admin" or not _compatible_write_target(node, extra=extra):
+            return "FAIL", None, "UNSUPPORTED: unverified Node version, capabilities or identity"
     proc = ssh_run(
         node["ssh_host"],
         ssh_user,
@@ -7883,6 +7898,13 @@ def _print_declarative_doc(doc: dict[str, Any], *, as_json: bool) -> None:
     if schema == "operation/v1":
         res = doc.get("result") or {}
         print(f"Plan {doc.get('plan_id')} [{doc.get('action')}] status={res.get('status')} approved={(doc.get('approval') or {}).get('approved')}")
+        for tag, targets in doc["global_suspensions"].items():
+            print(f"  Global suspension of {tag}: {', '.join(targets)}")
+        for pre in doc["precondition"].values():
+            if pre.get("affected_users"):
+                print(f"  {pre['node_name']} restart may interrupt all active users: {', '.join(pre['affected_users'])}")
+        for blocked in doc["blocked_nodes"]:
+            print(f"  {blocked['node_name']} blocked: {blocked['reason']}")
         for ch in doc.get("changes") or []:
             print(f"  - {ch.get('node_name')}: {ch.get('kind')} {ch.get('tag') or ch.get('field') or ''}")
         return
@@ -7902,13 +7924,21 @@ def cmd_desired(args: argparse.Namespace) -> int:
             if getattr(args, "rollback", False):
                 doc = dec.rollback_desired_migration(_FLEET_HOST)
             else:
-                doc = dec.migrate_workspace_to_desired(_FLEET_HOST, force=bool(getattr(args, "force", False)))
+                if getattr(args, "refresh", False):
+                    if not workspace_trust_active():
+                        raise ValueError("initialize a second-generation Workspace before refreshing")
+                    _WS.load_workspace_manifest()
+                    refreshed = dec.refresh_observed_nodes(_FLEET_HOST)
+                    if any(not node["ok"] for node in refreshed["nodes"]):
+                        _print_declarative_doc(refreshed, as_json=as_json)
+                        return 1
+                doc = dec.migrate_workspace_to_desired(_FLEET_HOST)
             _print_declarative_doc(doc, as_json=as_json)
             return 0
         if sub == "set-user":
-            enabled = not bool(getattr(args, "disable", False))
+            enabled = False if args.disable else True if args.enable else None
             raw_nodes = getattr(args, "nodes", None)
-            node_list = [n.strip() for n in raw_nodes.split(",") if n.strip()] if raw_nodes else None
+            node_list = [n.strip() for n in raw_nodes.split(",")] if raw_nodes is not None else None
             doc = dec.set_desired_user(
                 _FLEET_HOST,
                 args.tag,
@@ -7921,7 +7951,7 @@ def cmd_desired(args: argparse.Namespace) -> int:
             return 0
         if sub == "remove-user":
             raw_nodes = getattr(args, "nodes", None)
-            node_list = [n.strip() for n in raw_nodes.split(",") if n.strip()] if raw_nodes else None
+            node_list = [n.strip() for n in raw_nodes.split(",")] if raw_nodes is not None else None
             doc = dec.remove_desired_user(_FLEET_HOST, args.tag, node_names=node_list)
             _print_declarative_doc(doc, as_json=as_json)
             return 0
@@ -8004,7 +8034,8 @@ def cmd_apply(args: argparse.Namespace) -> int:
     dec = load_declarative_module()
     as_json = bool(getattr(args, "as_json", False))
     try:
-        rc, doc = dec.apply_plan(_FLEET_HOST, args.plan_id, yes=bool(getattr(args, "yes", False)))
+        rc, doc = dec.apply_plan(_FLEET_HOST, args.plan_id, yes=bool(getattr(args, "yes", False)),
+                                 proxy_probe=dec.load_apply_probe(_FLEET_HOST, args))
         _print_declarative_doc(doc, as_json=as_json)
         return rc
     except (ValueError, RuntimeError) as exc:
@@ -8022,7 +8053,8 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
             plan_id = getattr(args, "plan_id", None)
             if not plan_id:
                 die("reconcile --apply requires --plan-id ID --yes (explicit plan & approve first)", 2)
-            rc, doc = dec.apply_plan(_FLEET_HOST, plan_id, yes=bool(getattr(args, "yes", False)))
+            rc, doc = dec.apply_plan(_FLEET_HOST, plan_id, yes=bool(getattr(args, "yes", False)),
+                                     proxy_probe=dec.load_apply_probe(_FLEET_HOST, args))
             _print_declarative_doc(doc, as_json=as_json)
             return rc
         if getattr(args, "refresh", False):
@@ -8049,7 +8081,11 @@ def cmd_node_reconfigure(args: argparse.Namespace) -> int:
             plan_id = getattr(args, "plan_id", None)
             if not plan_id:
                 die("node reconfigure --apply requires --plan-id ID --yes", 2)
-            rc, doc = dec.apply_plan(_FLEET_HOST, plan_id, yes=bool(getattr(args, "yes", False)))
+            plan = dec.load_plan(_FLEET_HOST, plan_id)
+            if plan["type"] != "node.reconfigure" or plan["target"] != [args.name]:
+                raise ValueError("R-03 plan does not match selected node")
+            rc, doc = dec.apply_plan(_FLEET_HOST, plan_id, yes=bool(getattr(args, "yes", False)),
+                                     proxy_probe=dec.load_apply_probe(_FLEET_HOST, args))
             _print_declarative_doc(doc, as_json=as_json)
             return rc
         port = getattr(args, "port", None)
@@ -8199,7 +8235,11 @@ def _fetch_node_telemetry_batch(
         or payload.get("schema") != "observer-batch/v1"
         or not isinstance(payload.get("sections"), dict)
     ):
-        return None
+        # A malformed frame, transport error or old node is never a signal
+        # to silently retry each command separately.
+        return {"state": "UNSUPPORTED" if state == "UNSUPPORTED" else "ERROR",
+                "schema": "telemetry/v1", "reason": "OBSERVER_BATCH_UNAVAILABLE",
+                "credential_class": credential_class}
     sections = payload["sections"]
 
     def _batch_ssh_json(**kwargs: Any) -> tuple[str, Optional[dict[str, Any]], str]:
@@ -9749,6 +9789,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="local SSH private key; passed as -i with IdentitiesOnly=yes",
     )
     _add_node_lifecycle_credential_args(p_prov, with_sync_observer=False)
+    p_prov.add_argument("--sni", help="fresh REALITY hostname (default www.apple.com, alternatives aws.amazon.com or www.cisco.com)")
     p_prov.add_argument(
         "--server",
         dest="vcl_server",
@@ -9763,17 +9804,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_prov.add_argument(
         "--legacy-vless-uri-file",
         dest="legacy_uri_file",
-        help="local file with one VLESS Reality URI (legacy seed; path only)",
+        help="unsupported legacy seed flag (rejected)",
     )
     p_prov.add_argument(
         "--legacy-reality-private-key-file",
         dest="legacy_private_key_file",
-        help="local Reality private key file (legacy seed; path only)",
+        help="unsupported legacy seed flag (rejected)",
     )
     p_prov.add_argument(
         "--legacy-user-tag",
         dest="legacy_user_tag",
-        help="tag for seeded legacy user (not owner; requires other legacy flags)",
+        help="unsupported legacy seed flag (rejected)",
     )
     _add_json_flag(p_prov)
 
@@ -10673,19 +10714,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_d_show = d_sub.add_parser("show", help="show validated Desired State")
     _add_json_flag(p_d_show)
     p_d_mig = d_sub.add_parser("migrate", help="migrate existing Workspace + cache to Desired State")
-    p_d_mig.add_argument("--force", action="store_true", help="re-import into Desired State")
+    p_d_mig.add_argument("--refresh", action="store_true", help="read a fresh transaction snapshot from each Node")
     p_d_mig.add_argument("--rollback", action="store_true", help="restore pre-migration backup")
     _add_json_flag(p_d_mig)
     p_d_su = d_sub.add_parser("set-user", help="declare or update a desired user")
     p_d_su.add_argument("tag")
     dg_su = p_d_su.add_mutually_exclusive_group()
-    dg_su.add_argument("--enable", action="store_true", help="enable user (default)")
+    dg_su.add_argument("--enable", action="store_true", help="enable deployment, or lift global suspension without changing local decisions")
     dg_su.add_argument("--disable", action="store_true", help="disable user")
     p_d_su.add_argument("--nodes", help="comma-separated node names (default: all deployments)")
     p_d_su.add_argument("--display-name", dest="display_name")
     p_d_su.add_argument("--department")
     _add_json_flag(p_d_su)
-    p_d_ru = d_sub.add_parser("remove-user", help="remove user from desired state / node deployments")
+    p_d_ru = d_sub.add_parser("remove-user", help="revoke deployed credentials and keep history")
     p_d_ru.add_argument("tag")
     p_d_ru.add_argument("--nodes", help="comma-separated node names (default: all deployments)")
     _add_json_flag(p_d_ru)
@@ -10727,8 +10768,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_reconcile.add_argument("--refresh", action="store_true")
     p_reconcile.add_argument("--allow-remove-extra", action="store_true", dest="allow_remove_extra")
     _add_json_flag(p_reconcile)
+    p_recovery = sub.add_parser("verify-recovery", help="confirm a restored proxy path for a pending operation")
+    p_recovery.add_argument("name")
+    p_recovery.add_argument("--operation-id", required=True)
+    p_recovery.add_argument("--yes", action="store_true", required=True)
+    _add_json_flag(p_recovery)
+    for apply_parser in (p_apply, p_reconcile, p_reconf, p_recovery):
+        apply_parser.add_argument("--probe-profiles", help="private probe-profiles/v1 for every changed node")
+        apply_parser.add_argument("--probe-sing-box", default="sing-box", help="local sing-box executable")
 
-    sub.add_parser("version", help="print vcl-fleet version")
+    p_version = sub.add_parser("version", help="print vcl-fleet version")
+    p_version.add_argument("--json", dest="as_json", action="store_true", help="include development build ID")
     sub.add_parser("help", help="show this help")
     return parser
 
@@ -10745,8 +10795,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.print_help()
         return 0 if command == "help" else 2
     if command == "version":
+        if args.as_json:
+            print(json.dumps({"version": VCL_FLEET_VERSION, "build_id": VCL_FLEET_BUILD_ID}))
+            return 0
         sys.stdout.write(f"vcl-fleet {VCL_FLEET_VERSION}\n")
         return 0
+    if command in ("init", "node", "user", "access", "desired", "approve", "apply", "reconcile", "sync"):
+        if workspace_trust_active():
+            _WS.load_workspace_manifest()
     if command == "init":
         return cmd_init()
     if command == "cache":
@@ -11053,6 +11109,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         return cmd_approve(args)
     if command == "apply":
         return cmd_apply(args)
+    if command == "verify-recovery":
+        dec = load_declarative_module()
+        try:
+            with fleet_op_lock():
+                _WS.load_workspace_manifest()
+                node = require_node(load_registry(), args.name)
+                probe = dec.load_apply_probe(_FLEET_HOST, args)
+                if probe is None:
+                    die("verify-recovery requires --probe-profiles")
+                rc, doc, _ = dec.verify_recovery(_FLEET_HOST, node, args.operation_id, probe)
+                _print_declarative_doc(doc, as_json=args.as_json)
+                # The requested verification succeeded even if the original change was rolled back.
+                return 0 if rc in (dec.EXIT_OK, dec.EXIT_ROLLED_BACK) else rc
+        except (OSError, ValueError, RuntimeError):
+            die("recovery could not be verified, inspect the node transaction status")
     if command == "reconcile":
         return cmd_reconcile(args)
     die(f"unknown command: {command}", 2)

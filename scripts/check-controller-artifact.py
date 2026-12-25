@@ -65,6 +65,8 @@ def smoke(root):
     manifest = provision.verify_local_payload(provision.resolve_node_payload())
     version = fleet.VCL_FLEET_VERSION
     require(version == manifest["controller_version"], "controller version mismatch")
+    require(fleet.VCL_FLEET_BUILD_ID == manifest["build_id"] == provision.NODE_PAYLOAD_BUILD_ID,
+            "controller and payload build IDs differ")
     require(
         provision.NODE_PAYLOAD_VERSION == manifest["node_payload_version"],
         "node payload version mismatch",
@@ -140,6 +142,10 @@ def smoke(root):
                 target.chmod(member.mode)
     node_root = node_parent / ("vincula-node-" + provision.NODE_PAYLOAD_VERSION)
     node_locked = check_lock(node_root, "release.lock")
+    require((node_root / "lib/config_transaction.py").read_bytes() ==
+            (root / "lib/config_transaction.py").read_bytes(), "embedded Node transaction helper differs")
+    require((node_root / "lib/verify_snapshot.py").read_bytes() ==
+            (root / "lib/verify_snapshot.py").read_bytes(), "embedded verifier differs")
     require((node_root / 'schemas/history-coverage/v1.schema.json').is_file(), 'Node history coverage contract missing')
     for relative in ('tests/fixtures/schemas/history-coverage/v1-valid.json',
                      'tests/fixtures/schemas/history-coverage/v1-invalid-recovered.json'):

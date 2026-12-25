@@ -1360,6 +1360,17 @@ def build_restore_plan(
     mode (`include_secrets` and a secret-bearing archive): reuse those
     secrets byte-for-byte, still minting a new instance_id.
     """
+    if project_version == "0.6.0":
+        if (manifest.get("vincula_version") != project_version or state.get("project_version") != project_version
+                or toml_get(config_toml, "project_version") != project_version):
+            raise RestoreError("unsupported or conflicting backup version", "unsupported_version")
+        stored = state.get("node") or {}
+        target = stored.get("reality_server_name")
+        if (not isinstance(target, str) or not target or target.lower() == "www.microsoft.com"
+                or stored.get("reality_handshake_server") != target
+                or toml_get(config_toml, "reality_server_name") != target
+                or toml_get(config_toml, "reality_handshake_server") != target):
+            raise RestoreError("missing or inconsistent REALITY target", "invalid_archive")
     when = now or utc_now_iso()
     source_node_id = str(manifest.get("source_node_id") or "")
     source_instance_id = str(manifest.get("source_instance_id") or "")

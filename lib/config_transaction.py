@@ -51,6 +51,8 @@ verify_snapshot = _load_sibling("vcl_tx_verify", "verify_snapshot.py")
 accountd_runtime = _load_sibling("vcl_tx_accountd", "accountd_runtime.py")
 
 SCHEMA = "config-transaction/v1"
+NODE_VERSION = "0.6.0"
+BUILD_ID = "0.6.0-dev.1"
 UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
 )
@@ -101,7 +103,16 @@ def _chmod_if_posix(path: Path, mode: int) -> None:
         pass
 
 
-def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+def _sync_dir(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o600, *, service_config: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp = Path(tmp_name)
@@ -109,13 +120,14 @@ def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        _chmod_if_posix(tmp, mode)
+            if os.name == "posix":
+                if service_config and os.geteuid() == 0:
+                    import grp
+                    os.fchown(fh.fileno(), 0, grp.getgrnam("sing-box").gr_gid)
+                os.fchmod(fh.fileno(), mode)
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
-        _chmod_if_posix(path, mode)
+        _sync_dir(path.parent)
     except BaseException:
         try:
             tmp.unlink()
@@ -259,7 +271,8 @@ def validate_reality_server_name(host: Any) -> str:
         raise ValueError("reality_server_name length invalid")
     if any(ch.isspace() or ch in "\"'\\/?#@[]" for ch in val):
         raise ValueError("reality_server_name contains unsafe characters")
-    if not HOSTNAME_RE.fullmatch(val):
+    if (val != host or not HOSTNAME_RE.fullmatch(val) or val.split(".")[-1].isdigit()
+            or val.lower() == "www.microsoft.com"):
         raise ValueError(f"invalid reality_server_name: {val}")
     return val
 
@@ -306,6 +319,7 @@ def _users_summary(users_doc: dict[str, Any]) -> list[dict[str, Any]]:
         rows.append(
             {
                 "tag": u["tag"],
+                "user_id": u["user_id"],
                 "enabled": bool(u.get("enabled") is True),
                 "has_active_credential": any(
                     c.get("status") == "active" for c in (u.get("credentials") or [])
@@ -331,6 +345,10 @@ def _read_generation_meta(gen_dir: Path) -> Optional[dict[str, Any]]:
         return None
 
 
+def _bundle_hashes(gen_dir: Path) -> dict[str, str]:
+    return {name: _sha256_text((gen_dir / name).read_text(encoding="utf-8")) for name in BUNDLE_MEMBERS}
+
+
 def _bundle_valid(gen_dir: Path) -> bool:
     for name in BUNDLE_MEMBERS:
         if not (gen_dir / name).is_file():
@@ -339,6 +357,8 @@ def _bundle_valid(gen_dir: Path) -> bool:
     if not meta:
         return False
     try:
+        if meta.get("hashes") != _bundle_hashes(gen_dir):
+            return False
         settings = _parse_settings((gen_dir / "config.toml").read_text(encoding="utf-8"))
         state = json.loads((gen_dir / "state.json").read_text(encoding="utf-8"))
         users = json.loads((gen_dir / "users.json").read_text(encoding="utf-8"))
@@ -346,6 +366,11 @@ def _bundle_valid(gen_dir: Path) -> bool:
         cfg = json.loads(cfg_text)
         expected = verify_snapshot.desired(settings, state, users)
         if cfg != expected:
+            return False
+        node = state.get("node", state)
+        if (node.get("node_id") != meta["node_id"] or node.get("instance_id") != meta["instance_id"]
+                or meta["config_sha256"] != _sha256_text(cfg_text)
+                or meta["config_nonsecret_sha256"] != inspect_snapshot.config_hash(cfg_text)):
             return False
         if inspect_snapshot.config_hash(cfg_text) is None:
             return False
@@ -373,6 +398,7 @@ def _save_generation(
     _atomic_write_text(gen_dir / "users.json", users_text, 0o600)
     _atomic_write_text(gen_dir / "config.json", config_text, 0o640)
     _atomic_write_text(gen_dir / "owner.uri", owner_uri_text, 0o600)
+    meta = {**meta, "hashes": _bundle_hashes(gen_dir)}
     _atomic_write_text(
         gen_dir / "meta.json",
         json.dumps(meta, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
@@ -389,7 +415,7 @@ def _read_live_bundle(
     state_path = state_dir / "state.json"
     users_path = state_dir / "users.json"
     uri_path = state_dir / "owner.uri"
-    for p in (toml_path, state_path, users_path, config_path):
+    for p in (toml_path, state_path, users_path, config_path, uri_path):
         if not p.is_file():
             raise FileNotFoundError(f"missing required live config file: {p}")
     toml_text = toml_path.read_text(encoding="utf-8")
@@ -407,7 +433,12 @@ def _read_live_bundle(
     port = int(settings.get("port") or node.get("port") or 0)
     sni = settings.get("reality_server_name") or node.get("reality_server_name") or ""
     server = settings.get("server") or node.get("server") or ""
+    hashes = dict(zip(BUNDLE_MEMBERS, map(_sha256_text, (
+        toml_text, state_text, users_text, config_text, owner_uri_text
+    ))))
     return {
+        "hashes": hashes,
+        "revision": _sha256_text(json.dumps(hashes, sort_keys=True)),
         "toml_text": toml_text,
         "state_text": state_text,
         "users_text": users_text,
@@ -436,11 +467,14 @@ def _install_bundle_to_live(
     runtime_output: Optional[Path] = None,
     accountd_refresh: Optional[Callable[..., None]] = None,
 ) -> None:
+    if not _bundle_valid(gen_dir):
+        raise ValueError("invalid transaction bundle")
     _atomic_copy_file(gen_dir / "config.toml", state_dir / "config.toml", 0o600)
     _atomic_copy_file(gen_dir / "state.json", state_dir / "state.json", 0o600)
     _atomic_copy_file(gen_dir / "users.json", state_dir / "users.json", 0o600)
     _atomic_copy_file(gen_dir / "owner.uri", state_dir / "owner.uri", 0o600)
-    _atomic_copy_file(gen_dir / "config.json", config_path, 0o640)
+    _atomic_write_text(config_path, (gen_dir / "config.json").read_text(encoding="utf-8"),
+                       0o640, service_config=config_path == Path("/etc/sing-box/config.json"))
     if accountd_refresh is not None:
         accountd_refresh(state_dir=state_dir, data_dir=data_dir, output=runtime_output)
     elif os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -526,10 +560,12 @@ def _default_health_runner(
         cfg_ok = checks.get("configuration", {}).get("state") == "PASS"
         svc_ok = checks.get("services", {}).get("state") == "PASS"
         lst_ok = checks.get("listeners", {}).get("state") == "PASS"
-        if cfg_ok and svc_ok and lst_ok:
+        if cfg_ok and svc_ok and lst_ok and all(
+            checks.get(k, {}).get("state") == "PASS" for k in ("identity", "permissions", "integrity")
+        ):
             return True, ""
         time.sleep(1.0)
-    return False, "health gate failed: configuration/services/listeners did not reach PASS"
+    return False, "health gate failed: configuration/identity/permissions/integrity/services/listeners did not reach PASS"
 
 
 def _apply_mutations_to_docs(
@@ -549,6 +585,10 @@ def _apply_mutations_to_docs(
     if not node_id or not UUID_RE.fullmatch(str(node_id)):
         raise ValueError("live node_id missing or invalid")
 
+    sni = validate_reality_server_name(live["reality_server_name"])
+    if any(source.get(key) != sni for source in (settings, node)
+           for key in ("reality_server_name", "reality_handshake_server")):
+        raise ValueError("stored REALITY target is missing or inconsistent")
     changed_reconfig: list[str] = []
     clash_port = int(settings.get("clash_api_port") or 9090)
 
@@ -595,6 +635,18 @@ def _apply_mutations_to_docs(
             enabled = item.get("enabled")
             if not isinstance(enabled, bool):
                 raise ValueError(f"user {tag} enabled must be boolean")
+            if tag in want_by_tag:
+                raise ValueError(f"duplicate desired user {tag}")
+            if set(item) - {"tag", "user_id", "enabled", "display_name", "department", "explicit_remove", "action"}:
+                raise ValueError(f"unsupported user fields for {tag}")
+            uid = item.get("user_id")
+            if uid is not None:
+                if not isinstance(uid, str) or not UUID_RE.fullmatch(uid):
+                    raise ValueError("invalid user_id")
+                if tag in by_tag and by_tag[tag]["user_id"] != uid:
+                    raise ValueError(f"user_id mismatch for {tag}")
+            elif tag != "owner" and not (item.get("explicit_remove") and tag in by_tag):
+                raise ValueError(f"user_id required for {tag}")
             want_by_tag[tag] = enabled
 
         if "owner" not in want_by_tag or want_by_tag["owner"] is not True:
@@ -641,7 +693,7 @@ def _apply_mutations_to_docs(
                 continue
             if tag not in by_tag:
                 rec = {
-                    "user_id": str(uuid.uuid4()),
+                    "user_id": item["user_id"],
                     "tag": tag,
                     "display_name": str(item.get("display_name") or tag),
                     "department": str(item.get("department") or ""),
@@ -662,6 +714,8 @@ def _apply_mutations_to_docs(
                 order.append(tag)
 
         users_doc["users"] = [by_tag[t] for t in order]
+        if len({u["user_id"] for u in users_doc["users"]}) != len(order):
+            raise ValueError("duplicate user_id")
 
     toml_updates: dict[str, Any] = {}
     if port is not None:
@@ -724,7 +778,96 @@ def _client_refresh_hint(
     }
 
 
-def recover_if_needed(
+def _boot_id() -> str:
+    if sys.platform != "linux":
+        return "offline"
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def _arm_watchdog(operation_id: str, seconds: int) -> bool:
+    # Transient timer is independent of the SSH session. Old timers identify
+    # their own operation and cannot roll back a later candidate.
+    result = subprocess.run([
+        "systemd-run", "--quiet", "--collect", "--timer-property=AccuracySec=1s",
+        f"--on-active={seconds}s", "/usr/local/bin/vcl", "config", "transaction",
+        "expire", "--operation-id", operation_id, "--json",
+    ], capture_output=True, timeout=10)
+    return result.returncode == 0
+
+
+def _commit_generation(tx_dir: Path) -> None:
+    previous = tx_dir / "previous"
+    if previous.exists():
+        shutil.rmtree(previous)
+    os.replace(tx_dir / "current", previous)
+    _sync_dir(tx_dir)
+    if _fail_stage_hook() == "before_commit":
+        raise TransactionCrashInjected("crash before commit")
+    os.replace(tx_dir / "staged", tx_dir / "current")
+    _sync_dir(tx_dir)
+    if _fail_stage_hook() == "after_commit":
+        raise TransactionCrashInjected("crash after commit")
+    (tx_dir / "active_txn.json").unlink()
+    _sync_dir(tx_dir)
+
+
+def _read_marker(tx_dir: Path) -> dict:
+    data = json.loads((tx_dir / "active_txn.json").read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not data.get("operation_id"):
+        raise ValueError("corrupt transaction marker")
+    return data
+
+
+def _record_marker(tx_dir: Path, data: dict) -> None:
+    _atomic_write_text(tx_dir / "active_txn.json", json.dumps(data, sort_keys=True) + "\n")
+
+
+def _recovery_source(tx_dir: Path, marker: dict) -> Path:
+    current = tx_dir / "current"
+    source = current if current.exists() else tx_dir / "previous"
+    meta = _read_generation_meta(source) or {}
+    committed = (meta.get("generation") == marker.get("target_generation")
+                 and meta.get("operation_id") == marker.get("operation_id"))
+    if (not _bundle_valid(source) or not (committed or meta.get("generation") == marker.get("from_generation"))
+            or any(meta.get(k) != marker.get(k) for k in ("node_id", "instance_id"))):
+        raise ValueError("invalid recovery generation")
+    return source
+
+
+def guard_start(*, state_dir: Path, config_path: Path, tx_dir: Path) -> None:
+    """ExecStartPre. Never start mixed files or an unconfirmed candidate after reboot."""
+    if not (tx_dir / "active_txn.json").exists():
+        return
+    marker = _read_marker(tx_dir)
+    source = _recovery_source(tx_dir, marker)
+    if marker.get("boot_id") != _boot_id():
+        # Restore before starting. A later recover must still restart and verify.
+        _install_bundle_to_live(source, state_dir=state_dir, config_path=config_path)
+    live = _read_live_bundle(state_dir=state_dir, config_path=config_path)
+    if live["hashes"] == _bundle_hashes(source):
+        return
+    staged = tx_dir / "staged"
+    if (source.name != "current" or marker.get("state") != "ACTIVATING"
+            or time.monotonic() >= marker.get("deadline", float("inf")) or not _bundle_valid(staged)
+            or live["hashes"] != _bundle_hashes(staged)
+            or marker.get("boot_id") != _boot_id()):
+        raise ValueError("unverified or incomplete configuration generation")
+
+
+def _pending_recheck(tx_dir: Path, marker: dict, generation: int) -> dict:
+    """Local recovery is complete. Retain a write fence until the client path is confirmed."""
+    pending = {**marker, "state": "RECOVERY_PROBE_REQUIRED", "local_generation": generation}
+    if pending != marker:
+        _record_marker(tx_dir, pending)
+    return {
+        "schema": SCHEMA, "ok": False, "recovered": False, "status": "PARTIAL",
+        "operation_id": marker["operation_id"], "state": pending["state"], "code": pending["state"],
+        "generation": generation, "proxy_verification": "REQUIRED",
+        "recovery_guidance": "Verify the restored endpoint with vcl-fleet verify-recovery before another write.",
+    }
+
+
+def _recover_locked(
     *,
     state_dir: Path,
     config_path: Path,
@@ -733,6 +876,11 @@ def recover_if_needed(
     runtime_output: Optional[Path] = None,
     restart_runner: Optional[Callable[[int], tuple[bool, str]]] = None,
     accountd_refresh: Optional[Callable[..., None]] = None,
+    health_runner: Optional[Callable[[int], tuple[bool, str]]] = None,
+    binary_path: Path = Path("/usr/local/bin/sing-box"),
+    lib_dir: Path = Path("/usr/local/lib/vincula"),
+    accounting_db: Path = Path("/var/lib/vincula/accounting.db"),
+    root: Path = Path("/"),
 ) -> dict[str, Any]:
     """Recover cleanly if an interrupted ACTIVATING/ROLLBACK_FAILED marker exists."""
     active_file = tx_dir / "active_txn.json"
@@ -743,50 +891,60 @@ def recover_if_needed(
     except (OSError, json.JSONDecodeError):
         marker = {"state": "CORRUPT"}
 
-    chosen_name: Optional[str] = None
-    for candidate in ("current", "previous"):
-        gen_dir = _generation_dir(tx_dir, candidate)
-        if _bundle_valid(gen_dir):
-            chosen_name = candidate
-            break
-    if chosen_name is None:
-        return {
-            "recovered": False,
-            "state": "UNRECOVERABLE",
-            "detail": "neither current nor previous LKG bundle is valid",
-            "marker": marker,
-        }
-    gen_dir = _generation_dir(tx_dir, chosen_name)
+    def failure(code: str, state: str = "PARTIAL") -> dict[str, Any]:
+        return {"schema": SCHEMA, "ok": False, "recovered": False, "state": state,
+                "status": "PARTIAL", "operation_id": marker.get("operation_id"), "code": code,
+                "recovery_guidance": "Keep active_txn.json and generation files. Check services and retry vcl config transaction recover."}
+
+    if not isinstance(marker, dict):
+        marker = {}
+    if marker.get("state") == "RECOVERY_PROBE_REQUIRED":
+        return _pending_recheck(tx_dir, marker, marker["local_generation"])
+    if marker.get("state") not in ("ACTIVATING", "ROLLBACK_FAILED", "AWAITING_CONFIRMATION") or not marker.get("operation_id"):
+        return failure("INVALID_RECOVERY_MARKER", "UNRECOVERABLE")
+    try:
+        gen_dir = _recovery_source(tx_dir, marker)
+    except ValueError:
+        return failure("INVALID_RECOVERY_BUNDLE", "UNRECOVERABLE")
+    chosen_name = gen_dir.name
     meta = _read_generation_meta(gen_dir) or {}
-    _install_bundle_to_live(
-        gen_dir,
-        state_dir=state_dir,
-        config_path=config_path,
-        data_dir=data_dir,
-        runtime_output=runtime_output,
-        accountd_refresh=accountd_refresh,
-    )
-    if chosen_name == "previous":
-        cur_dir = _generation_dir(tx_dir, "current")
-        if cur_dir.exists():
-            shutil.rmtree(cur_dir)
-        shutil.copytree(gen_dir, cur_dir)
-    staged_dir = _generation_dir(tx_dir, "staged")
-    if staged_dir.exists():
-        shutil.rmtree(staged_dir)
-    port = int(meta.get("port") or 443)
-    if restart_runner is not None:
-        restart_runner(port)
-    else:
-        _default_restart_runner(port)
-    active_file.unlink(missing_ok=True)
+    try:
+        _install_bundle_to_live(
+            gen_dir, state_dir=state_dir, config_path=config_path, data_dir=data_dir,
+            runtime_output=runtime_output, accountd_refresh=accountd_refresh,
+        )
+        port = int(meta["port"])
+        if not (restart_runner or _default_restart_runner)(port)[0]:
+            return failure("RECOVERY_RESTART_FAILED")
+        healthy, _ = health_runner(port) if health_runner else _default_health_runner(
+            port, state_dir=state_dir, config_path=config_path, binary_path=binary_path,
+            lib_dir=lib_dir, accounting_db=accounting_db, root=root,
+        )
+        if not healthy or _read_live_bundle(state_dir=state_dir, config_path=config_path)["hashes"] != meta["hashes"]:
+            return failure("RECOVERY_HEALTH_FAILED")
+        if chosen_name == "previous":
+            os.replace(gen_dir, tx_dir / "current")
+        shutil.rmtree(tx_dir / "staged", ignore_errors=True)
+        if "deadline" in marker:
+            return _pending_recheck(tx_dir, marker, meta["generation"])
+        active_file.unlink()
+        _sync_dir(tx_dir)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+        return failure("RECOVERY_FAILED")
     return {
         "recovered": True,
         "state": "RECOVERED",
+        "operation_id": marker["operation_id"],
+        "proxy_verification": "REQUIRED",
         "restored_from": chosen_name,
         "generation": meta.get("generation"),
         "config_nonsecret_sha256": meta.get("config_nonsecret_sha256"),
     }
+
+
+def recover_if_needed(*, tx_dir: Path, **kwargs: Any) -> dict[str, Any]:
+    with _tx_lock(tx_dir):
+        return _recover_locked(tx_dir=tx_dir, **kwargs)
 
 
 def transaction_status(
@@ -807,6 +965,7 @@ def transaction_status(
             active_txn = {"state": "CORRUPT"}
     return {
         "schema": SCHEMA,
+        "build_id": BUILD_ID,
         "node_id": live["node_id"],
         "instance_id": live["instance_id"],
         "port": live["port"],
@@ -814,10 +973,88 @@ def transaction_status(
         "server_fingerprint": "sha256:" + _sha256_text(str(live["server"])),
         "config_nonsecret_sha256": live["config_nonsecret_sha256"],
         "users": live["users_summary"],
-        "current_generation": (cur_meta or {}).get("generation"),
+        "current_generation": (cur_meta or {}).get("generation", 1),
+        "revision": live["revision"],
         "previous_lkg_generation": (prev_meta or {}).get("generation"),
         "pending_transaction": active_txn,
+        "last_operation": (cur_meta or {}).get("receipt"),
+        "last_recovery_id": (cur_meta or {}).get("last_recovery_id"),
     }
+
+
+def finalize_transaction(
+    *, operation_id: str, decision: str, state_dir: Path, config_path: Path, tx_dir: Path,
+    binary_path: Path = Path("/usr/local/bin/sing-box"), lib_dir: Path = Path("/usr/local/lib/vincula"),
+    accounting_db: Path = Path("/var/lib/vincula/accounting.db"), root: Path = Path("/"),
+    restart_runner=None, health_runner=None,
+) -> tuple[int, dict]:
+    """Confirm a probed candidate, explicitly abort, or expire it locally."""
+    with _tx_lock(tx_dir):
+        stale = {"schema": SCHEMA, "operation_id": operation_id, "ok": False, "status": "PLAN_STALE"}
+        current = _read_generation_meta(tx_dir / "current") or {}
+        if not (tx_dir / "active_txn.json").exists():
+            if (decision == "confirm" and current.get("operation_id") == operation_id
+                    and _bundle_valid(tx_dir / "current") and current.get("receipt")):
+                return EXIT_OK, current["receipt"]
+            if decision == "expire":
+                return EXIT_OK, {"status": "CLEAN"}
+            return EXIT_PLAN_STALE, stale
+        marker = _read_marker(tx_dir)
+        if marker["operation_id"] != operation_id:
+            return EXIT_PLAN_STALE, stale
+        if decision == "confirm-recovery":
+            if marker.get("state") != "RECOVERY_PROBE_REQUIRED":
+                return EXIT_PLAN_STALE, stale
+            source = _recovery_source(tx_dir, marker)
+            live = _read_live_bundle(state_dir=state_dir, config_path=config_path)
+            if (source != tx_dir / "current" or current.get("generation") != marker["local_generation"]
+                    or live["hashes"] != current.get("hashes")):
+                return EXIT_PLAN_STALE, stale
+            healthy, _ = health_runner(live["port"]) if health_runner else _default_health_runner(
+                live["port"], state_dir=state_dir, config_path=config_path, binary_path=binary_path,
+                lib_dir=lib_dir, accounting_db=accounting_db, root=root)
+            if not healthy:
+                return EXIT_PARTIAL, _pending_recheck(tx_dir, marker, marker["local_generation"])
+            # A new plan after recovery must not collide with a partially completed attempt.
+            _atomic_write_text(source / "meta.json", json.dumps({**current, "last_recovery_id": operation_id}) + "\n")
+            (tx_dir / "active_txn.json").unlink()
+            _sync_dir(tx_dir)
+            committed = current.get("operation_id") == operation_id
+            if committed and current.get("receipt"):
+                return EXIT_OK, current["receipt"]
+            return EXIT_ROLLED_BACK, {"schema": SCHEMA, "ok": False, "operation_id": operation_id,
+                                      "status": "ROLLED_BACK", "lkg_restored": True,
+                                      "generation": current["generation"], "proxy_verification": "CONFIRMED",
+                                      "active_config_nonsecret_sha256": live["config_nonsecret_sha256"]}
+        if decision not in ("confirm", "abort", "expire"):
+            return EXIT_PLAN_STALE, stale
+        same_boot = marker.get("boot_id") == _boot_id()
+        expired = not same_boot or time.monotonic() >= marker.get("deadline", 0)
+        if decision == "expire" and not expired:
+            return EXIT_PLAN_STALE, stale
+        if decision == "confirm" and not expired and marker.get("state") == "AWAITING_CONFIRMATION":
+            staged = tx_dir / "staged"
+            meta = _read_generation_meta(staged) or {}
+            live = _read_live_bundle(state_dir=state_dir, config_path=config_path)
+            if (meta.get("operation_id") != operation_id or not _bundle_valid(staged)
+                    or meta.get("hashes") != live["hashes"] or not meta.get("receipt")
+                    or _recovery_source(tx_dir, marker) != tx_dir / "current"):
+                return EXIT_PLAN_STALE, stale
+            healthy, _ = health_runner(live["port"]) if health_runner else _default_health_runner(
+                live["port"], state_dir=state_dir, config_path=config_path, binary_path=binary_path,
+                lib_dir=lib_dir, accounting_db=accounting_db, root=root)
+            if healthy and time.monotonic() < marker["deadline"]:
+                _commit_generation(tx_dir)
+                return EXIT_OK, meta["receipt"]
+        restored = _recover_locked(state_dir=state_dir, config_path=config_path, tx_dir=tx_dir,
+                                   binary_path=binary_path, lib_dir=lib_dir, accounting_db=accounting_db,
+                                   root=root, restart_runner=restart_runner, health_runner=health_runner)
+        if not restored["recovered"]:
+            return EXIT_PARTIAL, restored
+        if restored["generation"] == marker.get("target_generation"):
+            return EXIT_OK, current["receipt"]
+        return EXIT_ROLLED_BACK, {**restored, "schema": SCHEMA, "ok": False, "status": "ROLLED_BACK",
+                                  "code": "CONFIRMATION_EXPIRED" if expired else "CONFIRMATION_FAILED"}
 
 
 def _fail_stage_hook() -> str:
@@ -841,53 +1078,48 @@ def apply_transaction(
     health_runner: Optional[Callable[[int], tuple[bool, str]]] = None,
     accountd_refresh: Optional[Callable[..., None]] = None,
     lock_timeout: float = 5.0,
+    watchdog: Optional[Callable[[str, int], bool]] = None,
 ) -> tuple[int, dict[str, Any]]:
     """Execute staged -> validate -> check -> activate -> health-gate -> LKG commit."""
     operation_id = str(spec.get("operation_id") or uuid.uuid4())
     try:
         with _tx_lock(tx_dir, timeout=lock_timeout):
-            recovery = recover_if_needed(
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", operation_id):
+                return EXIT_INVALID, {"ok": False, "status": "FAILED", "code": "INVALID_OPERATION_ID"}
+            window = spec.get("confirmation_timeout")
+            if window is not None and (type(window) is not int or not 30 <= window <= 300):
+                return EXIT_INVALID, {"ok": False, "status": "FAILED", "code": "INVALID_CONFIRMATION_TIMEOUT"}
+            current = _read_generation_meta(tx_dir / "current") or {}
+            if current.get("operation_id") == operation_id and current.get("receipt"):
+                if (tx_dir / "active_txn.json").exists() or not _bundle_valid(tx_dir / "current"):
+                    return EXIT_PARTIAL, {"ok": False, "operation_id": operation_id, "status": "PARTIAL",
+                                          "code": "RECOVERY_REQUIRED"}
+                if current.get("request_digest") != _sha256_text(json.dumps(spec, sort_keys=True)):
+                    return EXIT_PLAN_STALE, {"ok": False, "operation_id": operation_id, "status": "PLAN_STALE",
+                                             "code": "OPERATION_ID_REUSED"}
+                return EXIT_OK, current["receipt"]
+            if (tx_dir / "active_txn.json").exists():
+                marker = _read_marker(tx_dir)
+                if marker.get("state") == "AWAITING_CONFIRMATION":
+                    return EXIT_BUSY, {"ok": False, "operation_id": marker["operation_id"],
+                                       "status": "AWAITING_CONFIRMATION", "code": "PENDING_TRANSACTION"}
+            recovery = _recover_locked(
                 state_dir=state_dir,
                 config_path=config_path,
                 tx_dir=tx_dir,
                 data_dir=data_dir,
                 runtime_output=runtime_output,
                 restart_runner=restart_runner,
-                accountd_refresh=accountd_refresh,
+                accountd_refresh=accountd_refresh, health_runner=health_runner,
+                binary_path=binary_path, lib_dir=lib_dir, accounting_db=accounting_db, root=root,
             )
+            if recovery["state"] not in ("CLEAN", "RECOVERED"):
+                return EXIT_PARTIAL, recovery
             live = _read_live_bundle(state_dir=state_dir, config_path=config_path)
 
-            # Ensure baseline `current` generation exists before any precondition/mutation check
-            cur_dir = _generation_dir(tx_dir, "current")
+            cur_dir = tx_dir / "current"
             cur_meta = _read_generation_meta(cur_dir)
-            if cur_meta is None:
-                cur_gen = 1
-                cur_meta = {
-                    "schema": SCHEMA,
-                    "generation": cur_gen,
-                    "operation_id": "baseline",
-                    "created_at": _utc_now(),
-                    "node_id": live["node_id"],
-                    "instance_id": live["instance_id"],
-                    "port": live["port"],
-                    "reality_server_name": live["reality_server_name"],
-                    "server_fingerprint": "sha256:" + _sha256_text(str(live["server"])),
-                    "config_sha256": live["config_sha256"],
-                    "config_nonsecret_sha256": live["config_nonsecret_sha256"],
-                    "users_summary": live["users_summary"],
-                }
-                _save_generation(
-                    cur_dir,
-                    toml_text=live["toml_text"],
-                    state_text=live["state_text"],
-                    users_text=live["users_text"],
-                    config_text=live["config_text"],
-                    owner_uri_text=live["owner_uri_text"],
-                    meta=cur_meta,
-                )
-            else:
-                cur_gen = int(cur_meta.get("generation") or 1)
-
+            cur_gen = int((cur_meta or {}).get("generation", 1))
             prev_meta = _read_generation_meta(_generation_dir(tx_dir, "previous"))
             prev_gen = (prev_meta or {}).get("generation")
 
@@ -907,6 +1139,10 @@ def apply_transaction(
                 )
             if exp_gen is not None and int(exp_gen) != cur_gen:
                 stale_reasons.append(f"generation mismatch: expected {exp_gen}, got {cur_gen}")
+            if "expected_recovery_id" in spec and spec["expected_recovery_id"] != (cur_meta or {}).get("last_recovery_id"):
+                stale_reasons.append("a recovery intervened")
+            if spec.get("expected_revision") is not None and spec["expected_revision"] != live["revision"]:
+                stale_reasons.append("live bundle changed")
             if stale_reasons:
                 return EXIT_PLAN_STALE, {
                     "schema": SCHEMA,
@@ -927,6 +1163,20 @@ def apply_transaction(
 
             # Step 2: Generate & validate candidate bundle in memory
             try:
+                unknown = set(spec) - {"confirmation_timeout", "operation_id", "expected_node_id", "expected_instance_id",
+                                       "expected_config_nonsecret_sha256", "expected_generation", "expected_revision",
+                                       "expected_recovery_id",
+                                       "users", "port", "reality_server_name", "server"}
+                if unknown:
+                    raise ValueError("unsupported transaction fields")
+                if (live["settings"].get("project_version") != NODE_VERSION or
+                        live["state_doc"].get("project_version") != NODE_VERSION or
+                        (state_dir / "VERSION").read_text(encoding="utf-8").strip() != NODE_VERSION):
+                    raise ValueError("UNSUPPORTED: incompatible Node version")
+                if json.loads(live["config_text"]) != verify_snapshot.desired(
+                    live["settings"], live["state_doc"], live["users_doc"]
+                ):
+                    raise ValueError("live configuration is inconsistent")
                 candidate, new_toml_text, new_state_doc, new_users_doc, changed_reconfig = _apply_mutations_to_docs(
                     live,
                     desired_users=spec.get("users"),
@@ -961,7 +1211,7 @@ def apply_transaction(
             if (
                 new_nonsecret == live["config_nonsecret_sha256"]
                 and not changed_reconfig
-                and new_summary == live["users_summary"]
+                and new_users_doc == live["users_doc"]
                 and candidate["owner_uri_text"] == live["owner_uri_text"]
             ):
                 return EXIT_OK, {
@@ -979,9 +1229,19 @@ def apply_transaction(
                     "port": live["port"],
                     "reality_server_name": live["reality_server_name"],
                     "users": live["users_summary"],
+                    "revision": live["revision"],
                     "client_refresh_required": False,
                     "recovered_from_crash": bool(recovery.get("recovered")),
                 }
+
+            # Check both filesystems before writing a candidate or replacing the LKG.
+            required = sum(len(t.encode("utf-8")) for t in (
+                new_toml_text, new_state_text, new_users_text, new_config_text, candidate["owner_uri_text"],
+                live["toml_text"], live["state_text"], live["users_text"], live["config_text"], live["owner_uri_text"],
+            )) * 2 + 1024 * 1024
+            if any(shutil.disk_usage(p).free < required for p in (state_dir, config_path.parent, tx_dir)):
+                return EXIT_INVALID, {"ok": False, "status": "FAILED", "code": "INSUFFICIENT_SPACE",
+                                      "operation_id": operation_id, "changed": False, "restarted": False}
 
             # Step 4: Stage candidate generation
             next_gen = cur_gen + 1
@@ -990,6 +1250,7 @@ def apply_transaction(
                 "schema": SCHEMA,
                 "generation": next_gen,
                 "operation_id": operation_id,
+                "request_digest": _sha256_text(json.dumps(spec, sort_keys=True)),
                 "created_at": _utc_now(),
                 "node_id": live["node_id"],
                 "instance_id": live["instance_id"],
@@ -1035,24 +1296,47 @@ def apply_transaction(
                     "recovered_from_crash": bool(recovery.get("recovered")),
                 }
 
+            if cur_meta is None or cur_meta.get("hashes") != live["hashes"]:
+                cur_meta = {
+                    "schema": SCHEMA,
+                    "generation": cur_gen,
+                    "operation_id": "baseline",
+                    "created_at": _utc_now(),
+                    "node_id": live["node_id"],
+                    "instance_id": live["instance_id"],
+                    "port": live["port"],
+                    "reality_server_name": live["reality_server_name"],
+                    "server_fingerprint": "sha256:" + _sha256_text(str(live["server"])),
+                    "config_sha256": live["config_sha256"],
+                    "config_nonsecret_sha256": live["config_nonsecret_sha256"],
+                    "users_summary": live["users_summary"],
+                }
+                _save_generation(
+                    cur_dir,
+                    toml_text=live["toml_text"],
+                    state_text=live["state_text"],
+                    users_text=live["users_text"],
+                    config_text=live["config_text"],
+                    owner_uri_text=live["owner_uri_text"],
+                    meta=cur_meta,
+                )
+            if not _bundle_valid(cur_dir) or not _bundle_valid(staged_dir):
+                return EXIT_INVALID, {"ok": False, "status": "FAILED", "code": "INVALID_BUNDLE",
+                                      "operation_id": operation_id, "changed": False, "restarted": False}
             # Step 6: Record ACTIVATING marker & atomically install live bundle
             active_file = tx_dir / "active_txn.json"
-            _atomic_write_text(
-                active_file,
-                json.dumps(
-                    {
-                        "schema": SCHEMA,
-                        "state": "ACTIVATING",
-                        "operation_id": operation_id,
-                        "from_generation": cur_gen,
-                        "target_generation": next_gen,
-                        "started_at": _utc_now(),
-                    },
-                    indent=2,
-                )
-                + "\n",
-                0o600,
-            )
+            marker = {
+                "schema": SCHEMA, "state": "ACTIVATING", "operation_id": operation_id,
+                "node_id": live["node_id"], "instance_id": live["instance_id"],
+                "from_generation": cur_gen, "target_generation": next_gen,
+                "started_at": _utc_now(), "boot_id": _boot_id(),
+            }
+            if window is not None:
+                marker["deadline"] = time.monotonic() + window
+                if not (watchdog or _arm_watchdog)(operation_id, window):
+                    return EXIT_INVALID, {"status": "FAILED", "code": "WATCHDOG_UNAVAILABLE",
+                                          "ok": False, "changed": False, "restarted": False}
+            _record_marker(tx_dir, marker)
 
             if fail_stage == "mid_activate":
                 # Simulate mid-activation crash after writing partial live file
@@ -1121,8 +1405,10 @@ def apply_transaction(
                         accounting_db=accounting_db,
                         root=root,
                     )
-                shutil.rmtree(staged_dir, ignore_errors=True)
                 if rb_hg_ok:
+                    shutil.rmtree(staged_dir, ignore_errors=True)
+                    if window is not None:
+                        return EXIT_PARTIAL, _pending_recheck(tx_dir, marker, cur_gen)
                     active_file.unlink(missing_ok=True)
                     return EXIT_ROLLED_BACK, {
                         "schema": SCHEMA,
@@ -1144,10 +1430,9 @@ def apply_transaction(
                     active_file,
                     json.dumps(
                         {
-                            "schema": SCHEMA,
+                            **marker,
                             "state": "ROLLBACK_FAILED",
-                            "operation_id": operation_id,
-                            "detail": rb_hg_detail,
+                            "detail": "rollback health verification failed",
                             "failed_at": _utc_now(),
                         },
                         indent=2,
@@ -1171,21 +1456,14 @@ def apply_transaction(
                     "recovered_from_crash": bool(recovery.get("recovered")),
                 }
 
-            # Step 8: Health gate passed -> commit current -> previous (LKG), staged -> current
-            prev_dir = _generation_dir(tx_dir, "previous")
-            if prev_dir.exists():
-                shutil.rmtree(prev_dir)
-            shutil.move(str(cur_dir), str(prev_dir))
-            shutil.move(str(staged_dir), str(cur_dir))
-            active_file.unlink(missing_ok=True)
-
+            # Commit only after the required local and external checks.
             hint = _client_refresh_hint(
                 changed_fields=changed_reconfig,
                 port=candidate["port"],
                 reality_server_name=candidate["reality_server_name"],
                 server=candidate["server"],
             )
-            return EXIT_OK, {
+            receipt = {
                 "schema": SCHEMA,
                 "ok": True,
                 "status": "SUCCEEDED",
@@ -1201,10 +1479,24 @@ def apply_transaction(
                 "reality_server_name": candidate["reality_server_name"],
                 "server_fingerprint": "sha256:" + _sha256_text(str(candidate["server"])),
                 "users": new_summary,
+                "revision": _read_live_bundle(state_dir=state_dir, config_path=config_path)["revision"],
                 "client_refresh_required": bool(changed_reconfig),
                 "client_refresh_hint": hint,
                 "recovered_from_crash": bool(recovery.get("recovered")),
             }
+            meta = _read_generation_meta(staged_dir)
+            if not meta or _read_live_bundle(state_dir=state_dir, config_path=config_path)["hashes"] != meta["hashes"]:
+                raise ValueError("candidate changed during activation")
+            if window is not None:
+                receipt["proxy_verification"] = "CONFIRMED"
+            _atomic_write_text(staged_dir / "meta.json", json.dumps({**meta, "receipt": receipt}) + "\n")
+            if window is not None:
+                _record_marker(tx_dir, {**marker, "state": "AWAITING_CONFIRMATION"})
+                return EXIT_OK, {"schema": SCHEMA, "status": "AWAITING_CONFIRMATION",
+                                 "operation_id": operation_id, "node_id": live["node_id"],
+                                 "instance_id": live["instance_id"], "generation": next_gen}
+            _commit_generation(tx_dir)
+            return EXIT_OK, receipt
     except TimeoutError as exc:
         return EXIT_BUSY, {
             "schema": SCHEMA,
@@ -1216,12 +1508,21 @@ def apply_transaction(
             "detail": str(exc),
         }
 
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        pending = (tx_dir / "active_txn.json").exists()
+        return (EXIT_PARTIAL if pending else EXIT_INVALID), {
+            "schema": SCHEMA, "ok": False, "status": "PARTIAL" if pending else "FAILED",
+            "code": "ACTIVATION_INTERRUPTED" if pending else "PREPARATION_FAILED",
+            "operation_id": operation_id, "detail": type(exc).__name__,
+            "recovery_guidance": "Inspect transaction status and recover before retrying." if pending else None,
+        }
+
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Vincula Node config transaction manager")
     sub = parser.add_subparsers(dest="subcommand")
 
-    for name in ("status", "recover", "apply"):
+    for name in ("status", "recover", "apply", "confirm", "abort", "expire", "confirm-recovery", "guard-start"):
         p = sub.add_parser(name)
         p.add_argument("--state-dir", type=Path, default=Path(os.environ.get("VCL_STATE_DIR", "/etc/vincula")))
         p.add_argument("--config-path", type=Path, default=Path(os.environ.get("VCL_CONFIG_FILE", "/etc/sing-box/config.json")))
@@ -1230,6 +1531,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         p.add_argument("--accounting-db", type=Path, default=Path(os.environ.get("VCL_ACCOUNTING_DB_FILE", "/var/lib/vincula/accounting.db")))
         p.add_argument("--tx-dir", type=Path, default=Path(os.environ.get("VCL_TX_DIR", "/var/lib/vincula/transactions")))
         p.add_argument("--json", action="store_true", dest="as_json")
+        if name in ("confirm", "abort", "expire", "confirm-recovery"):
+            p.add_argument("--operation-id", required=True)
         if name == "apply":
             p.add_argument("--spec-json", help="Inline JSON transaction spec")
             p.add_argument("--spec-file", type=Path, help="Path to JSON transaction spec")
@@ -1242,14 +1545,26 @@ def main(argv: Optional[list[str]] = None) -> int:
             p.add_argument("--expected-config-hash")
 
     args = parser.parse_args(argv)
+    if args.subcommand == "guard-start":
+        guard_start(state_dir=args.state_dir, config_path=args.config_path, tx_dir=args.tx_dir)
+        return EXIT_OK
+    if args.subcommand in ("confirm", "abort", "expire", "confirm-recovery"):
+        rc, doc = finalize_transaction(
+            operation_id=args.operation_id, decision=args.subcommand, state_dir=args.state_dir,
+            config_path=args.config_path, tx_dir=args.tx_dir, binary_path=args.binary_path,
+            lib_dir=args.lib_dir, accounting_db=args.accounting_db,
+        )
+        sys.stdout.write(json.dumps(doc) + "\n")
+        return EXIT_OK if args.subcommand == "expire" and rc == EXIT_ROLLED_BACK else rc
     if args.subcommand == "status":
         doc = transaction_status(state_dir=args.state_dir, config_path=args.config_path, tx_dir=args.tx_dir)
         sys.stdout.write(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
         return EXIT_OK
     if args.subcommand == "recover":
-        doc = recover_if_needed(state_dir=args.state_dir, config_path=args.config_path, tx_dir=args.tx_dir)
+        doc = recover_if_needed(state_dir=args.state_dir, config_path=args.config_path, tx_dir=args.tx_dir,
+                                binary_path=args.binary_path, lib_dir=args.lib_dir, accounting_db=args.accounting_db)
         sys.stdout.write(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
-        return EXIT_OK if doc.get("state") != "UNRECOVERABLE" else EXIT_PARTIAL
+        return EXIT_OK if doc.get("state") in ("CLEAN", "RECOVERED") else EXIT_PARTIAL
     if args.subcommand == "apply":
         spec: dict[str, Any] = {}
         if args.spec_file:
@@ -1270,6 +1585,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             spec["expected_instance_id"] = args.expected_instance_id
         if args.expected_config_hash is not None:
             spec["expected_config_nonsecret_sha256"] = args.expected_config_hash
+        if spec.get("confirmation_timeout") is None:
+            spec["confirmation_timeout"] = 120
         rc, doc = apply_transaction(
             spec=spec,
             state_dir=args.state_dir,

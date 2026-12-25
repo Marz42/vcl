@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for 0.6.0 F06-02 / AC-6.0-01..06:
+"""Tests for 0.6.0 F06-02/03, AC-6.0-01..09:
 Authoritative Desired State, 6-state Diff, Plan/Approve/Precondition (PLAN_STALE),
 Node Config Transaction & LKG Rollback, Crash Recovery, and R-03 Typed Reconfiguration.
 """
@@ -13,6 +13,7 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -81,7 +82,7 @@ def _create_node_fixture(
 
     settings_text = "\n".join(
         [
-            'project_version = "0.5.5"',
+            'project_version = "0.6.0"',
             'sing_box_version = "1.13.18"',
             'architecture = "amd64"',
             f'node_id = "{node_id}"',
@@ -102,7 +103,7 @@ def _create_node_fixture(
 
     state_doc = {
         "schema_version": 2,
-        "project_version": "0.5.5",
+        "project_version": "0.6.0",
         "sing_box_version": "1.13.18",
         "architecture": "amd64",
         "installed_at": "2026-01-01T00:00:00Z",
@@ -163,7 +164,7 @@ def _create_node_fixture(
         tag="owner",
     )
     (state_dir / "owner.uri").write_text(uri_text, encoding="utf-8")
-    (state_dir / "VERSION").write_text("0.5.5\n", encoding="utf-8")
+    (state_dir / "VERSION").write_text("0.6.0\n", encoding="utf-8")
 
     bin_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     bin_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
@@ -249,7 +250,7 @@ class DeclarativeAndLKGTests(unittest.TestCase):
                 """
                 INSERT OR REPLACE INTO node_snapshot
                 (node_id, instance_id, name, vincula_version, ssh, proxy, accounting, registry, clock, synced_at)
-                VALUES (?, ?, 'lax', '0.5.5', 'OK', 'OK', 'OK', 'OK', 'OK', ?)
+                VALUES (?, ?, 'lax', '0.6.0', 'OK', 'OK', 'OK', 'OK', 'OK', ?)
                 """,
                 (self.node_id, self.instance_id, declarative._utc_now()),
             )
@@ -289,10 +290,15 @@ class DeclarativeAndLKGTests(unittest.TestCase):
                 "server_fingerprint": live["server_fingerprint"],
                 "config_nonsecret_sha256": live["config_nonsecret_sha256"],
                 "generation": 1,
+                "revision": live["revision"],
                 "capabilities": ["telemetry/v1", "declarative-apply/v1", "reconfigure/v1"],
                 "users": live["users"],
             },
         )
+
+    @staticmethod
+    def _probe(node, *, timeout):
+        return {"success": True, "reason": "OK"}
 
     def _make_ssh_dispatcher(
         self,
@@ -316,7 +322,7 @@ class DeclarativeAndLKGTests(unittest.TestCase):
             if args[:1] == ["vcl"]:
                 args = args[1:]
             if args[:2] == ["capabilities", "--json"]:
-                return 0, {"schema": "capabilities/v1", "node_version": "0.5.5", "capabilities": caps}, ""
+                return 0, {"schema": "capabilities/v1", "node_version": "0.6.0", "capabilities": caps}, ""
             if args[:3] == ["config", "transaction", "status"]:
                 doc = config_tx.transaction_status(
                     state_dir=self.node_paths["state_dir"],
@@ -324,6 +330,11 @@ class DeclarativeAndLKGTests(unittest.TestCase):
                     tx_dir=self.node_paths["tx_dir"],
                 )
                 return 0, doc, ""
+            if args[2:3] in (["confirm"], ["abort"], ["confirm-recovery"]):
+                rc, doc = config_tx.finalize_transaction(
+                    decision=args[2], operation_id=args[args.index("--operation-id") + 1],
+                    restart_runner=lambda _: (True, ""), health_runner=lambda _: (health_ok, ""), **self.node_paths)
+                return rc, doc, ""
             if args[:3] == ["config", "transaction", "apply"]:
                 idx = args.index("--spec-json")
                 spec_doc = json.loads(args[idx + 1])
@@ -343,6 +354,7 @@ class DeclarativeAndLKGTests(unittest.TestCase):
                     root=self.node_paths["root"],
                     check_runner=lambda _p: (check_ok, "mock check fail" if not check_ok else ""),
                     restart_runner=_rst,
+                    watchdog=lambda operation, seconds: True,
                     health_runner=lambda _p: (health_ok, "mock health fail" if not health_ok else ""),
                 )
                 return rc, doc, ""
@@ -378,7 +390,7 @@ class DeclarativeAndLKGTests(unittest.TestCase):
         self.assertTrue(mig["ok"])
         self.assertFalse(mig["already_migrated"])
         desired = mig["desired"]
-        self.assertEqual(desired["schema"], "desired-state/v1")
+        self.assertEqual(desired["schema"], "desired-state/v2")
         self.assertEqual(desired["deployments"][0]["node_id"], self.node_id)
         self.assertEqual(desired["deployments"][0]["service"]["port"], 443)
         self.assertEqual(desired["deployments"][0]["service"]["reality_server_name"], "www.cloudflare.com")
@@ -441,6 +453,8 @@ class DeclarativeAndLKGTests(unittest.TestCase):
                 "port": 443,
                 "reality_server_name": "www.cloudflare.com",
                 "config_nonsecret_sha256": "sha256:" + ("a" * 64),
+                "revision": "a" * 64,
+                "generation": 1,
                 "users": [
                     {"tag": "owner", "enabled": True},
                     {"tag": "rogue", "enabled": True},
@@ -518,7 +532,7 @@ class DeclarativeAndLKGTests(unittest.TestCase):
         dispatch, calls, restarts = self._make_ssh_dispatcher()
         rc, res = declarative.approve_plan(fleet._FLEET_HOST, p_noop["plan_id"])
         self.assertEqual(rc, 0)
-        rc, applied = declarative.apply_plan(fleet._FLEET_HOST, p_noop["plan_id"], yes=True, ssh_call=dispatch)
+        rc, applied = declarative.apply_plan(fleet._FLEET_HOST, p_noop["plan_id"], yes=True, ssh_call=dispatch, proxy_probe=self._probe)
         self.assertEqual(rc, 0)
         self.assertEqual(applied["result"]["status"], "NOOP")
         self.assertEqual(calls, [])
@@ -712,6 +726,7 @@ class DeclarativeAndLKGTests(unittest.TestCase):
             config_path=cfg_path,
             tx_dir=self.node_paths["tx_dir"],
             restart_runner=lambda _p: (True, ""),
+            health_runner=lambda _p: (True, ""),
         )
         self.assertTrue(rec["recovered"])
         self.assertEqual(rec["restored_from"], "current")
@@ -755,11 +770,11 @@ class DeclarativeAndLKGTests(unittest.TestCase):
             fleet._FLEET_HOST,
             "lax",
             port=8443,
-            reality_server_name="www.microsoft.com",
+            reality_server_name="www.cisco.com",
             server="edge.example.com",
         )
-        declarative.set_desired_user(fleet._FLEET_HOST, "alice", enabled=True)
-
+        with self.assertRaisesRegex(ValueError, "R-03"):
+            declarative.build_reconcile_plan(fleet._FLEET_HOST)
         plan = declarative.build_reconcile_plan(fleet._FLEET_HOST, operation_type="node.reconfigure")
         self.assertEqual(plan["action"], "APPLY")
         self.assertTrue(plan["risk"]["client_refresh_required"])
@@ -769,13 +784,13 @@ class DeclarativeAndLKGTests(unittest.TestCase):
         self.assertEqual(rc_app, 0)
 
         dispatch, calls, restarts = self._make_ssh_dispatcher()
-        rc_apply, done = declarative.apply_plan(fleet._FLEET_HOST, plan["plan_id"], yes=True, ssh_call=dispatch)
+        rc_apply, done = declarative.apply_plan(fleet._FLEET_HOST, plan["plan_id"], yes=True, ssh_call=dispatch, proxy_probe=self._probe)
         self.assertEqual(rc_apply, 0)
         self.assertEqual(done["result"]["status"], "SUCCEEDED")
         self.assertTrue(done["result"]["client_refresh_required"])
         hint = done["result"]["client_refresh_hints"][self.node_id]
         self.assertEqual(hint["port"], 8443)
-        self.assertEqual(hint["reality_server_name"], "www.microsoft.com")
+        self.assertEqual(hint["reality_server_name"], "www.cisco.com")
         self.assertEqual(hint["changed_fields"], ["port", "reality_server_name", "server"])
         declarative.assert_secret_free(done)
 
@@ -784,7 +799,7 @@ class DeclarativeAndLKGTests(unittest.TestCase):
         self.assertTrue((self.node_paths["tx_dir"] / "current" / "config.json").is_file())
         owner_uri = (self.node_paths["state_dir"] / "owner.uri").read_text(encoding="utf-8")
         self.assertIn("11111111-1111-4111-8111-111111111111@edge.example.com:8443", owner_uri)
-        self.assertIn("sni=www.microsoft.com", owner_uri)
+        self.assertIn("sni=www.cisco.com", owner_uri)
 
         snap = verify_snap.build_snapshot(
             state_dir=self.node_paths["state_dir"],
@@ -829,6 +844,421 @@ class DeclarativeAndLKGTests(unittest.TestCase):
         # Journal entry recorded cleanly without secrets
         journal = fleet.read_operation_journal(limit=10)
         self.assertTrue(any(j.get("operation_id") == plan["plan_id"] and j.get("state") == "SUCCEEDED" for j in journal))
+
+
+    def test_ac60_07_scoped_disable_and_metadata(self):
+        host = fleet._FLEET_HOST
+        second = str(uuid.uuid4())
+        reg = fleet.load_registry()
+        ref = fleet.allocate_node_credential_ref("tokyo", "admin")
+        fleet.bind_identity_file(ref, str(self.key_file))
+        fleet.add_node(reg, node_id=second, name="tokyo", ssh_host="203.0.113.11",
+                       ssh_user="root", ssh_port=22, admin_credential_ref=ref)
+        fleet.save_registry(None, reg)
+        self.nodes = {
+            "lax": self.node_paths,
+            "tokyo": _create_node_fixture(self.node_paths["root"].parent / "tokyo",
+                                          node_id=second, instance_id=str(uuid.uuid4())),
+        }
+        dispatch, calls, restarts = self._make_ssh_dispatcher()
+
+        def route(host, node, argv, **kwargs):
+            with mock.patch.object(self, "node_paths", self.nodes[node["name"]]):
+                return dispatch(host, node, argv, **kwargs)
+
+        def apply():
+            plan = declarative.build_reconcile_plan(host)
+            self.assertEqual(declarative.approve_plan(host, plan["plan_id"])[0], 0)
+            rc, doc = declarative.apply_plan(host, plan["plan_id"], yes=True, ssh_call=route, proxy_probe=self._probe)
+            self.assertEqual(rc, 0, doc.get("result", {}).get("status"))
+            return plan
+
+        def users(name):
+            path = self.nodes[name]["state_dir"] / "users.json"
+            return {u["tag"]: u for u in json.loads(path.read_text())["users"]}
+
+        declarative.refresh_observed_nodes(host, ssh_call=route)
+        declarative.migrate_workspace_to_desired(host)
+        for tag in ("alice", "bob"):
+            declarative.set_desired_user(host, tag)
+        apply()
+        tokyo, lax = users("tokyo"), users("lax")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(fleet.main(["desired", "set-user", "alice", "--disable", "--nodes", "lax"]), 0)
+        plan = declarative.build_reconcile_plan(host, save=False)
+        self.assertEqual([(c["node_name"], c["kind"], c["tag"]) for c in plan["changes"]],
+                         [("lax", "disable_user", "alice")])
+        self.assertEqual(tokyo["alice"]["user_id"], lax["alice"]["user_id"])
+        self.assertNotEqual(tokyo["alice"]["credentials"][0]["uuid"], lax["alice"]["credentials"][0]["uuid"])
+        calls.clear()
+        apply()
+        self.assertEqual(restarts[0], 3)
+        self.assertEqual(tokyo, users("tokyo"))
+        self.assertEqual(lax["bob"], users("lax")["bob"])
+        self.assertFalse(users("lax")["alice"]["enabled"])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(fleet.main(["desired", "set-user", "alice", "--display-name", "Alice"]), 0)
+        declarative.refresh_observed_nodes(host, ssh_call=route)
+        self.assertTrue(declarative.build_reconcile_plan(host)["noop"])
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            declarative.set_desired_user(host, "alice", node_names=["lax", "typo"], enabled=True)
+        declarative.set_desired_user(host, "alice", enabled=False)
+        with self.assertRaisesRegex(ValueError, "globally"):
+            declarative.set_desired_user(host, "alice", enabled=True, node_names=["lax"])
+        self.assertEqual([c["node_name"] for c in apply()["changes"]], ["tokyo"])
+        declarative.remove_desired_user(host, "alice", node_names=["lax"])
+        self.assertEqual(apply()["changes"][0]["kind"], "revoke_user")
+        self.assertEqual(users("lax")["alice"]["credentials"][0]["status"], "revoked")
+        self.assertEqual(users("tokyo")["alice"]["credentials"][0]["status"], "active")
+        self.assertTrue(declarative.build_reconcile_plan(host)["noop"])
+
+    def test_ac60_08_unsupported_intent_cannot_be_noop(self):
+        host = fleet._FLEET_HOST
+        declarative.migrate_workspace_to_desired(host)
+        for field, value, ref, name in [
+            ("policies", [{"name": "reject-download", "action": "reject"}], "policy_refs", ["reject-download"]),
+            ("egresses", [{"name": "external", "type": "socks5"}], "egress_ref", "external"),
+            ("policies", [], "policy_refs", ["missing"]),
+            ("egresses", [], "egress_ref", "direct"),
+        ]:
+            desired = declarative.get_desired_state(host)
+            desired[field] = value
+            desired["deployments"][0][ref] = name
+            if not value and ref == "egress_ref":
+                desired["users"][0]["policy"] = "block"
+            with self.subTest(ref=ref, name=name), self.assertRaisesRegex(ValueError, "UNSUPPORTED"):
+                declarative.validate_desired_state(desired)
+
+    def test_ac60_04_failed_recovery_preserves_marker_and_blocks_writes(self):
+        paths = self.node_paths
+        marker = paths["tx_dir"] / "active_txn.json"
+        with mock.patch.dict(os.environ, {"VCL_TX_FAIL_STAGE": "mid_activate"}):
+            with self.assertRaises(config_tx.TransactionCrashInjected):
+                config_tx.apply_transaction(spec={"port": 8443, "operation_id": "interrupted"},
+                                            check_runner=lambda _: (True, ""), **paths)
+        args = {k: paths[k] for k in ("state_dir", "config_path", "tx_dir")}
+        rec = config_tx.recover_if_needed(**args, restart_runner=lambda _: (False, "restart failed"))
+        self.assertEqual(rec["state"], "PARTIAL")
+        self.assertEqual(json.loads(marker.read_text())["operation_id"], "interrupted")
+        rc, doc = config_tx.apply_transaction(spec={"port": 9443}, **paths,
+                                              restart_runner=lambda _: (True, ""),
+                                              health_runner=lambda _: (False, "unhealthy"))
+        self.assertEqual(rc, config_tx.EXIT_PARTIAL)
+        self.assertEqual(json.loads(marker.read_text())["operation_id"], "interrupted")
+        self.assertEqual(doc["operation_id"], "interrupted")
+        rec = config_tx.recover_if_needed(**args, restart_runner=lambda _: (True, ""),
+                                          health_runner=lambda _: (True, ""))
+        self.assertEqual(rec["state"], "RECOVERED")
+        self.assertFalse(marker.exists())
+
+    def test_ac60_03_expiry_identity_generation_and_consumption(self):
+        host = fleet._FLEET_HOST
+        declarative.migrate_workspace_to_desired(host)
+        declarative.set_desired_user(host, "alice")
+        dispatch, calls, restarts = self._make_ssh_dispatcher()
+        plan = declarative.build_reconcile_plan(host)
+        pid = plan["plan_id"]
+        declarative.approve_plan(host, pid)
+        with mock.patch.object(declarative.time, "time", return_value=time.time() + 601):
+            rc, out = declarative.apply_plan(host, pid, yes=True, ssh_call=dispatch)
+        self.assertEqual(rc, declarative.EXIT_PLAN_STALE)
+        self.assertEqual(out["result"]["code"], "APPROVAL_EXPIRED")
+        self.assertEqual(calls, [])
+        declarative.approve_plan(host, pid)
+        rc, out = declarative.apply_plan(host, pid, yes=True, ssh_call=dispatch)
+        self.assertEqual(out["code"], "PROXY_PROBE_REQUIRED")
+        self.assertEqual(restarts[0], 0)
+        self.key_file.write_text("rotated-fixture", encoding="utf-8")
+        rc, out = declarative.apply_plan(host, pid, yes=True, ssh_call=dispatch)
+        self.assertEqual(out["result"]["code"], "CREDENTIAL_CHANGED")
+
+        def advanced(*args, **kwargs):
+            rc, doc, detail = dispatch(*args, **kwargs)
+            if "current_generation" in doc:
+                doc["current_generation"] += 1
+            return rc, doc, detail
+
+        pid = declarative.build_reconcile_plan(host)["plan_id"]
+        declarative.approve_plan(host, pid)
+        rc, _ = declarative.apply_plan(host, pid, yes=True, ssh_call=advanced, proxy_probe=self._probe)
+        self.assertEqual(rc, declarative.EXIT_PLAN_STALE)
+        self.assertEqual(restarts[0], 0)
+        rc, doc = declarative.apply_plan(host, pid, yes=True, ssh_call=dispatch, proxy_probe=self._probe)
+        self.assertEqual(rc, 0)
+        self.assertEqual(doc["result"]["nodes"][self.node_id]["proxy_verification"], "CONFIRMED")
+        rc, out = declarative.apply_plan(host, pid, yes=True, ssh_call=dispatch, proxy_probe=self._probe)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out["code"], "APPROVAL_REQUIRED")
+        self.assertEqual(restarts[0], 1)
+        saved = declarative._plans_dir(host) / f"{pid}.json"
+        altered = json.loads(saved.read_text())
+        altered["changes"][0]["tag"] = "bob"
+        saved.write_text(json.dumps(altered))
+        with self.assertRaisesRegex(ValueError, "PLAN_STALE"):
+            declarative.load_plan(host, pid)
+
+    def test_ac60_04_failed_external_probe_restores_revoked_credentials(self):
+        host = fleet._FLEET_HOST
+        dispatch, calls, _ = self._make_ssh_dispatcher()
+        declarative.migrate_workspace_to_desired(host)
+        declarative.set_desired_user(host, "alice")
+
+        def execute(probe):
+            pid = declarative.build_reconcile_plan(host)["plan_id"]
+            declarative.approve_plan(host, pid)
+            return declarative.apply_plan(host, pid, yes=True, ssh_call=dispatch, proxy_probe=probe)
+
+        self.assertEqual(execute(self._probe)[0], 0)
+        users = self.node_paths["state_dir"] / "users.json"
+        before = users.read_bytes()
+        declarative.remove_desired_user(host, "alice")
+        calls.clear()
+        outcomes = iter([{"success": False, "reason": "HTTP_FAILED"}, {"success": True, "reason": "OK"}])
+        rc, doc = execute(lambda *a, **kw: next(outcomes))
+        self.assertEqual(rc, declarative.EXIT_ROLLED_BACK)
+        self.assertEqual(doc["result"]["status"], "ROLLED_BACK")
+        self.assertTrue(any("abort" in call for call in calls))
+        self.assertEqual(users.read_bytes(), before)
+        # A verified rollback can be planned again with fresh, independent approval.
+        retried = declarative.build_reconcile_plan(host)
+        self.assertNotEqual(doc["plan_id"], retried["plan_id"])
+        self.assertFalse(retried["approval"]["approved"])
+        self.assertEqual(execute(self._probe)[0], 0)
+
+    def test_ac60_04_controller_recovers_lost_confirmation_without_replay(self):
+        host = fleet._FLEET_HOST
+        dispatch, calls, restarts = self._make_ssh_dispatcher()
+
+        def lost_reply(host, node, argv, **kwargs):
+            result = dispatch(host, node, argv, **kwargs)
+            if "confirm" in argv:
+                raise TimeoutError("fixture: reply lost after commit")
+            return result
+
+        declarative.migrate_workspace_to_desired(host)
+        declarative.set_desired_user(host, "alice")
+        plan = declarative.build_reconcile_plan(host)
+        declarative.approve_plan(host, plan["plan_id"])
+        rc, done = declarative.apply_plan(host, plan["plan_id"], yes=True, ssh_call=lost_reply,
+                                          proxy_probe=self._probe)
+        self.assertEqual(rc, 0)
+        self.assertEqual(done["result"]["status"], "SUCCEEDED")
+        self.assertEqual(restarts[0], 1)
+        self.assertEqual(sum("apply" in argv for argv in calls), 1)
+        self.assertEqual(calls[-1][3], "status")
+        self.assertTrue(declarative.build_reconcile_plan(host)["noop"])
+
+    def test_ac60_01_legacy_and_missing_observations_refuse_writes(self):
+        host = fleet._FLEET_HOST
+        path = fleet.fleet_registry_path()
+        before = path.read_bytes()
+        dispatch, calls, restarts = self._make_ssh_dispatcher()
+
+        def old(host, node, argv, **kwargs):
+            rc, doc, detail = dispatch(host, node, argv, **kwargs)
+            if "capabilities" in argv:
+                doc["node_version"] = "0.5.5"
+            return rc, doc, detail
+
+        refreshed = declarative.refresh_observed_nodes(host, ssh_call=old)
+        self.assertEqual(refreshed["nodes"][0]["code"], "UNSUPPORTED")
+        with self.assertRaisesRegex(RuntimeError, "fresh compatible"):
+            declarative.migrate_workspace_to_desired(host)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(restarts[0], 0)
+        self.assertEqual(len(calls), 1)
+        declarative.refresh_observed_nodes(host, ssh_call=dispatch)
+        declarative.migrate_workspace_to_desired(host)
+        with self.assertRaisesRegex(ValueError, "overwrite"):
+            declarative.migrate_workspace_to_desired(host, force=True)
+        manifest = self.home / "workspace.json"
+        original = json.loads(manifest.read_text())
+        self.assertEqual(original["schema_version"], 2)
+        original["schema_version"] = 1
+        manifest.write_text(json.dumps(original))
+        with self.assertRaises(SystemExit), mock.patch.object(fleet, "ssh_run") as ssh:
+            fleet.main(["desired", "set-user", "alice"])
+        ssh.assert_not_called()
+
+    def test_ac60_01_imperative_paths_refuse_first_generation_and_missing_capabilities(self):
+        node = fleet.require_node(fleet.load_registry(), "lax")
+        for version, caps in (("0.5.5", ["declarative-apply/v1"]), ("0.6.0", ["telemetry/v1"])):
+            commands = []
+
+            def respond(*args, **kwargs):
+                argv = args[3]
+                commands.append(argv)
+                self.assertIn(argv[1], ("identity", "capabilities"))
+                data = ({"vincula_version": version, "node_id": self.node_id, "instance_id": self.instance_id}
+                        if argv[1] == "identity" else
+                        {"schema": "capabilities/v1", "node_version": version, "capabilities": caps})
+                return subprocess.CompletedProcess(argv, 0, json.dumps(data), "")
+
+            with mock.patch.object(fleet, "ssh_run", side_effect=respond):
+                state, _, message = fleet.ssh_remote_json(node, ["vcl", "user", "rotate", "alice", "--json"])
+            self.assertEqual(state, "FAIL")
+            self.assertIn("UNSUPPORTED", message)
+            self.assertEqual(len(commands), 1 if version == "0.5.5" else 2)
+
+    def test_ac60_04_watchdog_and_lost_confirm(self):
+        paths = self.node_paths
+        marker = paths["tx_dir"] / "active_txn.json"
+        config = paths["config_path"]
+        before = config.read_bytes()
+        checks = dict(check_runner=lambda _: (True, ""), restart_runner=lambda _: (True, ""),
+                      health_runner=lambda _: (True, ""))
+        spec = {"operation_id": "attempt1", "port": 8443, "confirmation_timeout": 120}
+        rc, out = config_tx.apply_transaction(spec=spec, watchdog=lambda *_: False, **checks, **paths)
+        self.assertEqual(out["code"], "WATCHDOG_UNAVAILABLE")
+        self.assertFalse(marker.exists())
+        self.assertEqual(config.read_bytes(), before)
+        arm = mock.Mock(return_value=True)
+        rc, out = config_tx.apply_transaction(spec=spec, watchdog=arm, **checks, **paths)
+        self.assertEqual(out["status"], "AWAITING_CONFIRMATION")
+        arm.assert_called_once_with("attempt1", 120)
+        self.assertTrue(marker.exists())
+        self.assertNotEqual(config.read_bytes(), before)
+        verify = {k: checks[k] for k in ("restart_runner", "health_runner")}
+        rc, _ = config_tx.finalize_transaction(operation_id="other", decision="expire", **verify, **paths)
+        self.assertEqual(rc, config_tx.EXIT_PLAN_STALE)
+        with mock.patch.object(config_tx.time, "monotonic", return_value=time.monotonic() + 130):
+            rc, doc = config_tx.finalize_transaction(operation_id="attempt1", decision="expire", **verify, **paths)
+        self.assertEqual(rc, config_tx.EXIT_PARTIAL)
+        self.assertEqual(doc["code"], "RECOVERY_PROBE_REQUIRED")
+        self.assertEqual(config.read_bytes(), before)
+        self.assertTrue(marker.exists())
+        dispatch, calls, _ = self._make_ssh_dispatcher()
+        host = fleet._FLEET_HOST
+        node = fleet.require_node(fleet.load_registry(), "lax")
+        rc, _, _ = declarative.verify_recovery(host, node, "attempt1",
+                                                lambda *a, **kw: {"success": False}, caller=dispatch)
+        self.assertEqual(rc, config_tx.EXIT_PARTIAL)
+        self.assertTrue(marker.exists())
+        self.assertFalse(any("confirm-recovery" in call for call in calls))
+        rc, doc, _ = declarative.verify_recovery(host, node, "attempt1", self._probe, caller=dispatch)
+        self.assertEqual(rc, config_tx.EXIT_ROLLED_BACK)
+        self.assertEqual(doc["proxy_verification"], "CONFIRMED")
+        self.assertFalse(marker.exists())
+        spec["operation_id"] = "attempt2"
+        config_tx.apply_transaction(spec=spec, watchdog=arm, **checks, **paths)
+        rc, first = config_tx.finalize_transaction(operation_id="attempt2", decision="confirm", **verify, **paths)
+        self.assertEqual(rc, 0)
+        rc, second = config_tx.finalize_transaction(operation_id="attempt2", decision="confirm", **verify, **paths)
+        self.assertEqual(first, second)
+        self.assertEqual(second["generation"], 2)
+
+    def test_ac60_04_guard_and_commit_crashes(self):
+        paths = self.node_paths
+        guard = {k: paths[k] for k in ("state_dir", "config_path", "tx_dir")}
+        for where, expected in (("mid_activate", 443), ("before_commit", 443), ("after_commit", 8443)):
+            with self.subTest(where=where):
+                with mock.patch.dict(os.environ, {"VCL_TX_FAIL_STAGE": where}):
+                    with self.assertRaises(config_tx.TransactionCrashInjected):
+                        config_tx.apply_transaction(spec={"port": 8443}, check_runner=lambda _: (True, ""),
+                                                    restart_runner=lambda _: (True, ""), health_runner=lambda _: (True, ""),
+                                                    **paths)
+                if where != "after_commit":
+                    with self.assertRaisesRegex(ValueError, "incomplete"):
+                        config_tx.guard_start(**guard)
+                with mock.patch.object(config_tx, "_boot_id", return_value="different-boot"):
+                    config_tx.guard_start(**guard)
+                self.assertEqual(config_tx.transaction_status(**guard)["port"], expected)
+                self.assertTrue((paths["tx_dir"] / "active_txn.json").exists())
+                result = config_tx.recover_if_needed(**guard, restart_runner=lambda _: (True, ""),
+                                                     health_runner=lambda _: (True, ""))
+                self.assertEqual(result["state"], "RECOVERED")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer integration")
+    def test_ac60_09_installer_and_transactions_share_identity_and_sni(self):
+        # Use the production shell renderers, including the accounting routes.
+        # Deliberately keep the advertised VPS address different from the SNI.
+        script = r"""
+source ./vincula.sh
+target=$(select_reality_host)
+mkdir -p "$1"
+owner=11111111-1111-4111-8111-111111111111
+private=mock_private_key
+public=mock_public_key
+sid=abcd1234
+render_state "$1/state.json" 203.0.113.10 443 "$target" "$owner" "$private" "$public" "$sid" \
+  2026-08-12T00:00:00Z amd64 false false 0 0 /var/lib/sing-box /usr/sbin/nologin "$2" test "$3"
+render_users "$1/users.json" "$owner" 2026-08-12T00:00:00Z "" "" "$2"
+render_settings "$1/config.toml" 203.0.113.10 443 "$target" amd64 9090 test-secret 90 90 "$2" test
+render_sing_box_config_from_registry "$1/config.json" "$1/users.json" "$private" "$sid" \
+  443 "$target" 0.0.0.0 9090 test-secret true
+render_vless_uri "$owner" 203.0.113.10 443 "$target" "$public" "$sid" > "$1/owner.uri"
+printf '%s\n' "$VINCULA_VERSION" > "$1/VERSION"
+"""
+        for selected in (None, "aws.amazon.com", "www.cisco.com", "www.cloudflare.com"):
+            expected = selected or "www.apple.com"
+            with self.subTest(host=expected):
+                env = os.environ.copy()
+                env.pop("VCL_REALITY_HOST", None)
+                if selected:
+                    env["VCL_REALITY_HOST"] = selected
+                dest = self.base / expected
+                subprocess.run(["bash", "-c", script, "test", str(dest), self.node_id, self.instance_id],
+                               cwd=ROOT, env=env, check=True, capture_output=True)
+                args = dict(state_dir=dest, config_path=dest / "config.json", tx_dir=dest / "tx")
+                status = config_tx.transaction_status(**args)
+                self.assertEqual(status["reality_server_name"], expected)
+                before = (dest / "owner.uri").read_bytes()
+                self.assertIn(f"@203.0.113.10:443?".encode(), before)
+                self.assertIn(f"&sni={expected}&".encode(), before)
+                restart = mock.Mock(return_value=(True, ""))
+                runners = dict(check_runner=lambda _: (True, ""), restart_runner=restart,
+                               health_runner=lambda _: (True, ""))
+                rc, doc = config_tx.apply_transaction(spec={"port": 443}, **args, **runners)
+                self.assertEqual((rc, doc["status"]), (0, "NOOP"))
+                restart.assert_not_called()
+                uid = str(uuid.uuid4())
+                with mock.patch.dict(os.environ, {"VCL_REALITY_HOST": "different.example"}):
+                    rc, doc = config_tx.apply_transaction(
+                        spec={"users": [{"tag": "owner", "enabled": True},
+                                        {"tag": "alice", "user_id": uid, "enabled": True}]},
+                        **args, **runners)
+                self.assertEqual((rc, doc["status"]), (0, "SUCCEEDED"))
+                self.assertEqual(before, (dest / "owner.uri").read_bytes())
+                tls = json.loads((dest / "config.json").read_text())["inbounds"][0]["tls"]
+                self.assertEqual((tls["server_name"], tls["reality"]["handshake"]["server"]), (expected, expected))
+                self.assertEqual((dest / "config.json").stat().st_mode & 0o777, 0o640)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux registry and flock integration")
+    def test_ac60_03_cli_rotation_invalidates_approval_and_preserves_account(self):
+        host = fleet._FLEET_HOST
+        dispatch, calls, restarts = self._make_ssh_dispatcher()
+        declarative.migrate_workspace_to_desired(host)
+        declarative.set_desired_user(host, "alice")
+        initial = declarative.build_reconcile_plan(host)
+        declarative.approve_plan(host, initial["plan_id"])
+        rc, _ = declarative.apply_plan(host, initial["plan_id"], yes=True, ssh_call=dispatch, proxy_probe=self._probe)
+        self.assertEqual(rc, 0)
+        declarative.set_desired_user(host, "bob")
+        pending = declarative.build_reconcile_plan(host)
+        declarative.approve_plan(host, pending["plan_id"])
+        state_dir = self.node_paths["state_dir"]
+        users = state_dir / "users.json"
+        before = json.loads(users.read_text())["users"]
+        env = dict(os.environ, VCL_LOCK_FILE=str(self.base / "vcl.lock"))
+        script = r"""
+source ./vincula.sh
+users_registry_mutate "$1/users.json" rotate alice "$2" "$3"
+render_sing_box_config_from_registry "$4" "$1/users.json" \
+  "$(json_quoted_field "$1/state.json" reality_private_key)" \
+  "$(json_quoted_field "$1/state.json" reality_short_id)" \
+  443 www.cloudflare.com 0.0.0.0 9090 "$(toml_get "$1/config.toml" clash_api_secret)" true
+"""
+        subprocess.run(["bash", "-c", script, "test", str(state_dir), str(uuid.uuid4()), self.node_id,
+                        str(self.node_paths["config_path"])], cwd=ROOT, env=env, check=True, capture_output=True)
+        after = json.loads(users.read_text())["users"]
+        self.assertEqual(before[0], after[0])
+        self.assertEqual(before[1]["user_id"], after[1]["user_id"])
+        self.assertEqual([c["status"] for c in after[1]["credentials"]], ["revoked", "active"])
+        calls.clear()
+        rc, _ = declarative.apply_plan(host, pending["plan_id"], yes=True, ssh_call=dispatch, proxy_probe=self._probe)
+        self.assertEqual(rc, declarative.EXIT_PLAN_STALE)
+        self.assertEqual(restarts[0], 1)
+        self.assertFalse(any("apply" in argv for argv in calls))
 
     def test_fake_ssh_fixture_and_ui_declarative_surface(self) -> None:
         fake_ssh = _load_mod("fake_ssh_decl_fixture", "tests/fixtures/fake-ssh")

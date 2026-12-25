@@ -20,10 +20,10 @@ CAPABILITIES_MAX_BYTES = 4096
 REMOTE_CMD = ["vcl", "capabilities", "--json"]
 
 # Support is tied to the current paired release, not merely protocol parsing.
-# Older versions can still be identified for explicit one-time migration.
+# Older versions can still be identified for read-only diagnosis.
 # Do not normalize prereleases or assume an untested future Node is supported.
-MINIMUM_NODE_VERSION = "0.5.5"
-SUPPORTED_NODE_VERSION = "0.5.5"
+MINIMUM_NODE_VERSION = "0.6.0"
+SUPPORTED_NODE_VERSION = "0.6.0"
 
 
 def node_support(version: str) -> dict[str, Any]:
@@ -109,8 +109,7 @@ def fetch_capabilities(
         result["reason"] = "NODE_VERSION_UNSUPPORTED"
         result["detail"] = (
             "Node version is outside this Controller's supported runtime; "
-            "use node upgrade plan for an explicit migration to 0.5.5. "
-            "Unknown, prerelease and future upgrade sources may be refused."
+            "archive legacy state separately and use a fresh second-generation deployment."
         )
     return result
 

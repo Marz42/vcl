@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# vincula v0.5.5
+# vincula v0.6.0
 # Minimal, pinned sing-box bootstrap for Debian/Ubuntu VPS hosts.
 #
 # Supported environment overrides:
 #   VCL_SERVER        Public IP address or hostname written to the VLESS URI.
 #   VCL_PORT          Listening port (default: 443).
-#   VCL_REALITY_HOST  REALITY handshake server and SNI (default: www.cloudflare.com).
+#   VCL_REALITY_HOST  REALITY handshake server and SNI (default: www.apple.com).
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-readonly VINCULA_VERSION="0.5.5"
+readonly VINCULA_VERSION="0.6.0"
 _VINCULA_ROOT=""
 _vincula_self="${BASH_SOURCE[0]:-}"
 if [[ -n "$_vincula_self" && -f "$_vincula_self" ]]; then
@@ -28,7 +28,7 @@ readonly SING_BOX_ARM64_SHA256="a894f6152cade4a2c9d062762d54dea0c1aee673ab4759e0
 readonly PUBLIC_IP_URL="https://api.ipify.org"
 readonly DEFAULT_LISTEN="0.0.0.0"
 readonly BACKUP_MARKER=".vincula-backup"
-readonly DEFAULT_REALITY_HOST="www.cloudflare.com"
+readonly DEFAULT_REALITY_HOST="www.apple.com"
 # Version-specific knowledge for SING_BOX_VERSION, not a permanent property of the domain.
 # Revisit when the pinned sing-box release changes. See SagerNet/sing-box#4290.
 readonly -a KNOWN_BAD_REALITY_HOSTS=(
@@ -169,13 +169,11 @@ load_vincula_common || true
 
 usage() {
   cat <<'USAGE'
-vincula v0.3.2
+vincula v0.6.0 (development build)
 
 Usage:
   sudo bash vincula.sh
   sudo bash vincula.sh --runtime-only
-  sudo bash vincula.sh --legacy-vless-uri-file FILE \
-    --legacy-reality-private-key-file FILE --legacy-user-tag TAG
   bash vincula.sh --help
   bash vincula.sh --version
 
@@ -190,9 +188,9 @@ Python libraries) without writing /etc/vincula/VERSION and without generating
 identity. Finish on that host with:
   sudo vcl restore FILE --reissue-output FILE --server HOST
 
-The normal installation path is non-interactive. Existing vincula v0.3.2
-credentials are preserved when the script is run again. Older 0.1.x and
-0.2.0–0.3.0 installations are migrated in place without rotating UUID or REALITY keys.
+Fresh installations default to www.apple.com. Explicit alternatives include
+aws.amazon.com and www.cisco.com. Rechecks preserve the stored SNI and keys.
+First-generation upgrades and legacy URI seeding are unsupported.
 Use 'vcl uninstall' to remove a Vincula-managed installation.
 USAGE
 }
@@ -560,11 +558,16 @@ Upstream: SagerNet/sing-box#4290
 Choose another target with VCL_REALITY_HOST."
 }
 
+valid_reality_name() {
+  local host=$1
+  [[ "$host" =~ ^[a-zA-Z0-9.-]+$ && "$host" != *. && ! "$host" =~ \.[0-9]+$ ]] && is_dns_name "$host"
+}
+
 select_reality_host() {
   local host
-  if [[ -n "${VCL_REALITY_HOST:-}" ]]; then
+  if [[ -v VCL_REALITY_HOST ]]; then
     host=$VCL_REALITY_HOST
-    is_dns_name "$host" || die "VCL_REALITY_HOST must be a valid DNS name."
+    valid_reality_name "$host" || die "VCL_REALITY_HOST must be a valid DNS name."
   else
     host=$DEFAULT_REALITY_HOST
   fi
@@ -579,12 +582,8 @@ curl_supports_socks5_hostname() {
 }
 
 is_supported_upgrade_from() {
-  local from=$1
-  [[ "$from" != "$VINCULA_VERSION" ]] || return 1
-  case "$from" in
-    0.1.0|0.1.1|0.1.2|0.1.3|0.1.4|0.1.5|0.2.0|0.2.1|0.2.2|0.2.3|0.2.4|0.2.5|0.2.6|0.2.7|0.2.8|0.2.9|0.3.0|0.3.1-dev|0.3.1-rc1|0.3.1-rc2|0.3.1|0.3.2|0.5.0|0.5.1|0.5.2|0.5.3) return 0 ;;
-    *) return 1 ;;
-  esac
+  # 0.6.0 starts a new Fleet. No first-generation upgrade sources.
+  return 1
 }
 
 mint_or_preserve_instance_id() {
@@ -1423,12 +1422,8 @@ passwd_identity_matches() {
 
 resolve_migration_reality_host() {
   local current=$1
-  if ! is_known_bad_reality_host "$current"; then
-    printf '%s\n' "$current"
-    return 0
-  fi
-  [[ -n "${VCL_REALITY_HOST:-}" ]] || return 1
-  select_reality_host
+  valid_reality_name "$current" && ! is_known_bad_reality_host "$current" || return 1
+  printf '%s\n' "$current"
 }
 
 install_manifest_matches_expected() {
@@ -1446,7 +1441,7 @@ render_systemd_unit() {
   local output=$1
   cat > "$output" <<'UNIT'
 # Managed-By: vincula
-# Vincula-Version: 0.3.2
+# Vincula-Version: 0.6.0
 [Unit]
 Description=sing-box (managed by vincula)
 Documentation=https://sing-box.sagernet.org/
@@ -1459,6 +1454,7 @@ User=sing-box
 Group=sing-box
 # Go 1.24+ enables MPTCP by default for listeners; keep it off (CVE-2026-98432).
 Environment=GODEBUG=multipathtcp=0
+ExecStartPre=+/usr/bin/python3 -I -B /usr/local/lib/vincula/config_transaction.py guard-start
 ExecStartPre=/usr/local/bin/sing-box check -c /etc/sing-box/config.json
 ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
 ExecReload=/bin/kill -HUP $MAINPID
@@ -2012,6 +2008,12 @@ verify_existing_install() {
   installed_project_version=${installed_project_version//$'\n'/}
 
   require_canonical_files
+  local stored_sni
+  stored_sni=$(toml_get "$SETTINGS_FILE" reality_server_name)
+  resolve_migration_reality_host "$stored_sni" >/dev/null || die "Installed REALITY target is missing or incompatible."
+  [[ "$stored_sni" == "$(toml_get "$SETTINGS_FILE" reality_handshake_server)" &&
+     "$stored_sni" == "$(json_quoted_field "$STATE_FILE" reality_handshake_server)" ]] ||
+    die "Installed REALITY handshake and SNI disagree."
   [[ -e "$HELPER_PATH" ]] || die "Existing vincula installation is incomplete: missing ${HELPER_PATH}."
   if verify_identity_consistency "$STATE_FILE" "$SETTINGS_FILE" "$CONFIG_FILE" "$URI_FILE" "$USERS_FILE" >/dev/null; then
     log_ok "identity and credentials consistent"
@@ -2137,7 +2139,7 @@ handle_existing_install() {
     migrate_existing_install "$installed_project_version"
     return
   fi
-  die "Installed vincula version is ${installed_project_version}; this installer can migrate 0.1.0-0.1.5, 0.2.0-0.3.0, 0.3.1-dev, 0.3.1-rc1, 0.3.1-rc2, 0.3.1, and 0.3.2 to ${VINCULA_VERSION}, but will not downgrade or skip versions."
+  die "Unsupported installed version: $installed_project_version. Archive it separately. 0.6.0 requires a fresh installation."
 }
 
 wait_for_service() {
@@ -2803,10 +2805,11 @@ install_new_node() {
 
   "$BINARY_PATH" check -c "$CONFIG_FILE" >/dev/null
   sha256sum --check --status "$BINARY_CHECKSUM_FILE" || die "Installed binary checksum verification failed."
+  # The service start guard and its imports must exist before first start.
+  install_accountd_artifacts
   systemctl daemon-reload
   systemctl enable --now sing-box.service >/dev/null
   wait_for_service "$port" || die "sing-box did not become healthy after installation."
-  install_accountd_artifacts
   validate_accounting_artifacts
   enable_accountd_service
 
@@ -2871,12 +2874,18 @@ main() {
   (( EUID == 0 )) || die "Run this installer as root (for example: sudo bash vincula.sh)."
   read_os_release
   is_supported_os "$OS_ID" "$OS_VERSION" || die "Unsupported platform: ${OS_ID} ${OS_VERSION}. Supported: Debian 12/13 and Ubuntu 22.04/24.04/26.04."
+  if legacy_seed_requested; then
+    die "UNSUPPORTED: legacy seed is not supported in 0.6.0."
+  fi
+  if [[ -f "$VERSION_FILE" ]]; then
+    [[ "$(< "$VERSION_FILE")" == "$VINCULA_VERSION" ]] || die "Unsupported installed version. Archive it separately before starting a new Fleet."
+  elif [[ -e "$SETTINGS_FILE" || -e "$STATE_FILE" || -e "$USERS_FILE" || -e "$CONFIG_FILE" ]]; then
+    die "Existing state without VERSION. Refusing to overwrite."
+  elif (( ! runtime_only )); then
+    select_reality_host >/dev/null
+  fi
   ensure_dependencies
   check_systemd
-
-  if [[ -f "$VERSION_FILE" ]] && legacy_seed_requested; then
-    die "Legacy seed requires a clean host."
-  fi
 
   if [[ -f "$VERSION_FILE" ]]; then
     if (( runtime_only )); then

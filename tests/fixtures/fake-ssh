@@ -32,7 +32,7 @@ NODES = HERE / "nodes"
 
 FORBIDDEN = ("StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null")
 KNOWN_KINDS = ("identity", "status", "verify", "capabilities", "telemetry_snapshot", "telemetry_batch", "user", "audit", "backup", "restore", "upgrade", "observer", "config", "reconfigure")
-NODE_PAYLOAD_VERSION = os.environ.get("VCL_FAKE_NODE_VERSION", "0.5.5").strip() or "0.5.5"
+NODE_PAYLOAD_VERSION = os.environ.get("VCL_FAKE_NODE_VERSION", "0.6.0").strip() or "0.6.0"
 NODE_TARBALL_BASENAME = f"vincula-node-{NODE_PAYLOAD_VERSION}.tar.gz"
 USER_ID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -198,13 +198,15 @@ def _write_json(path: Path, data: object) -> None:
 
 def _observation_supported(alias: str) -> bool:
     forced = os.environ.get("VCL_FAKE_NODE_VERSION", "").strip()
+    if forced.startswith("0.3."):
+        return False
     if forced and alias != "lax" and alias != "lax2" and alias != "tokyo":
         return True
     if forced and alias in ("lax", "lax2", "tokyo"):
         return True
     ident = _load_fixture(alias, "identity")
     ver = str(ident.get("vincula_version") or "")
-    return ver.startswith("0.5.")
+    return ver.startswith(("0.5.", "0.6."))
 
 
 def _installer_mode() -> str | None:
@@ -391,6 +393,8 @@ def _load_fixture(name: str, kind: str) -> dict:
                 path = override
     with path.open(encoding="utf-8") as fh:
         data = json.load(fh)
+    if kind == "identity" and NODES in path.parents and os.environ.get("VCL_FAKE_NODE_VERSION"):
+        data["vincula_version"] = NODE_PAYLOAD_VERSION
     if isinstance(data, dict) and "utc_now" in data:
         data["utc_now"] = _utc_now()
     override = os.environ.get("VCL_FAKE_INSTANCE_ID", "").strip()
@@ -1229,7 +1233,7 @@ def _handle_restore(alias: str, host: str, argv: list[str]) -> int:
             new_clash_secret=os.environ.get("VCL_RESTORE_CLASH_SECRET")
             or "fake-clash-secret",
             target_server=flags.get("server") or host,
-            project_version="0.3.1",
+            project_version=NODE_PAYLOAD_VERSION,
         )
     except SystemExit as exc:
         sys.stderr.write(f"fake-ssh: restore failed: {exc}\n")
@@ -1241,7 +1245,7 @@ def _handle_restore(alias: str, host: str, argv: list[str]) -> int:
     node = plan["state"].get("node") if isinstance(plan["state"].get("node"), dict) else {}
     identity = {
         "schema_version": 1,
-        "vincula_version": "0.3.1",
+        "vincula_version": NODE_PAYLOAD_VERSION,
         "node_id": plan["node_id"],
         "instance_id": plan["new_instance_id"],
         "node_name": node.get("node_name") or alias,
@@ -1260,7 +1264,7 @@ def _handle_restore(alias: str, host: str, argv: list[str]) -> int:
     marker = node_dir / ".runtime-only"
     if marker.is_file() or marker.is_symlink():
         marker.unlink()
-    (node_dir / "VERSION").write_text("0.3.1\n", encoding="utf-8")
+    (node_dir / "VERSION").write_text(NODE_PAYLOAD_VERSION + "\n", encoding="utf-8")
     result = {
         "schema_version": 1,
         "ok": True,
@@ -1927,6 +1931,7 @@ def _fake_run_vincula_installer(alias: str, argv: list[str]) -> int | None:
             sys.stderr.write("fake-ssh: legacy argv must be paths only\n")
             return 1
         _seed_owner_and_legacy_users(alias, legacy_tag)
+    _apply_upgrade_identity(alias)
     return 0
 
 
@@ -2026,9 +2031,18 @@ def _handle_config_transaction(alias: str, kind: str, rest: list[str]) -> int:
             config_path=config_path,
             tx_dir=tx_dir,
             restart_runner=lambda _p: (True, ""),
+            health_runner=lambda _p: (True, ""),
         )
         _emit_json(doc)
-        return 0 if doc.get("state") != "UNRECOVERABLE" else 22
+        return 0 if doc.get("state") in ("CLEAN", "RECOVERED") else 22
+    if sub in ("confirm", "abort", "expire", "confirm-recovery"):
+        rc, doc = tx.finalize_transaction(
+            state_dir=state_dir, config_path=config_path, tx_dir=tx_dir,
+            operation_id=args[args.index("--operation-id") + 1], decision=sub,
+            restart_runner=lambda _p: (True, ""), health_runner=lambda _p: (True, ""),
+        )
+        _emit_json(doc)
+        return rc
     if sub != "apply":
         sys.stderr.write("usage: vcl config transaction status|recover|apply ...\n")
         return 2
@@ -2074,6 +2088,7 @@ def _handle_config_transaction(alias: str, kind: str, rest: list[str]) -> int:
         accounting_db=node_dir / "accounting.db",
         tx_dir=tx_dir,
         root=node_dir,
+        watchdog=lambda operation_id, seconds: True,
         check_runner=lambda _p: (os.environ.get("VCL_FAKE_CHECK_FAIL", "").strip() != "1", "fake check failed"),
         restart_runner=lambda _p: (True, ""),
         health_runner=lambda _p: (os.environ.get("VCL_FAKE_HEALTH_FAIL", "").strip() != "1", "fake health failed"),

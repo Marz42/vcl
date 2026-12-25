@@ -1,8 +1,9 @@
 # Vincula controller (`vcl-fleet`)
 
-The paired Node and Controller 0.5.5 passed H05 and merged into `main` in
-[PR #15](https://github.com/Marz42/vcl/pull/15). See the repository's
-[0.5.5 runbook](https://github.com/Marz42/vcl/blob/9cab4ac/docs/operations/0.5.5-closeout-runbook.md) for migration and recovery.
+**0.6.0-dev.1 development build. Live verification is pending.** Use an independent
+Workspace with blank test nodes. Retain older installations and backups separately.
+The first-generation [H05 runbook](https://github.com/Marz42/vcl/blob/9cab4ac/docs/operations/0.5.5-closeout-runbook.md) covers the previous release.
+
 Workstation Fleet Users & Audit CLI. **No root, no systemd, no `/etc/vincula`.**
 This zip is a user-local tool: it has no installer and no node `release.lock`.
 Integrity: `controller.lock` (per-member SHA-256) inside the zip, plus an
@@ -13,9 +14,11 @@ Runtime siblings next to `lib/vincula-fleet.py` include `vincula-audit.py`,
 `vincula-backup.py`, `vincula-audit-archive.py`, `workspace.py`, `access.py`,
 `trust.py`, `provision.py`, `legacy_seed.py`, and `vincula-ui/` (Local Audit UI).
 
-**Compatibility (0.5.5):** Controller and embedded Node payload
-are both `0.5.5` (minimum supported Node `0.5.5`; paired runtime `0.5.5` only). Includes the SSH credential manager
-v2: deterministic Agent-fingerprint and Identity-File modes, machine-local public-key
+**Compatibility**. This build pairs Controller 0.6.0 with Node 0.6.0.
+New installations use `www.apple.com` for REALITY. Specify `node provision --sni`
+or `VCL_REALITY_HOST` to select an alternative. A conflicting or invalid target
+stops provisioning. Existing installations retain their configured SNI.
+The SSH credential manager supports deterministic Agent-fingerprint and Identity-File modes, machine-local public-key
 selectors, `CREDENTIAL_MIGRATION_REQUIRED`, and `access migrate`. Connections use
 `-F <null config>`, an explicit `-i`, and `IdentitiesOnly=yes`; OpenSSH no longer
 walks default/config identities. `~/.ssh/config` is intentionally ignored for VCL
@@ -36,20 +39,26 @@ identity check discards the earlier snapshot and reports AUTH_FAILED, TIMEOUT
 or ERROR; checks from a replaced instance are not shown as current evidence.
 Legacy `verify --json` is unchanged for upgrade/restore consumers.
 
-One-time ingress allows 0.3.1/0.3.2/0.5.0/0.5.1/0.5.2/0.5.3 → 0.5.5; this is not a maintained old-Node runtime matrix. Prereleases are not normalized.
-Capability discovery preserves the reported version but returns UNSUPPORTED /
-NODE_VERSION_UNSUPPORTED outside the paired 0.5.5 runtime. Telemetry, monitoring
-and enhanced verification do not treat old Node capabilities as supported.
-Explicit identity/upgrade/recovery and historical data tools remain available
-for operator-directed migration; the support policy is not a universal SSH ACL.
-Seventeen public schemas ship under `schemas/` with `controller.lock`.
+Controller 0.6.0 refuses upgrade plans from the first generation and reports
+`NODE_VERSION_UNSUPPORTED` for other runtimes. Use a fresh schema-2 Workspace.
+The declarative controller stores `desired-state/v2`. Keep probe profiles outside
+the Workspace. Approved changes require `apply PLAN --yes --probe-profiles FILE`
+and a working local sing-box client. The Node awaits external confirmation for
+120 seconds starting before activation. Check pending operations with
+`vcl config transaction status --json`. Treat a missing acknowledgement as an
+unknown result and inspect the Node before retrying. If the marker reads
+`RECOVERY_PROBE_REQUIRED`, supply the **restored** profile to
+`vcl-fleet verify-recovery NAME --operation-id ID --probe-profiles FILE --yes`.
+Refresh observations and generate a new plan after recovery. A successful
+recovery check confirms the restored path. The original change may have rolled back.
+
 Accounting and fleet-cache schema 5 use verified staged migrations. Independent
 daily history survives raw pruning. `cache status --json` reports the local
 8 GiB cap, 80% warning and 512 MiB free-space floor; over-limit imports stop
 without deleting history. Node secrets use descriptors/private inputs, and Agent
 selector publication isolates refs and failed rebindings.
 
-The merge did not create a version tag or GitHub Release. The
+The first-generation
 [H05 record](https://github.com/Marz42/vcl/blob/9cab4ac/docs/evidence/0.5.5/HUMAN_ACCEPTANCE.md) documents the real-node
 upgrade checks, continuous run, and support limitations.
 
@@ -74,7 +83,7 @@ Monitoring and dedicated probe setup: `docs/operations/monitoring-runbook.md`.
 ```bat
 bin\vcl-fleet.cmd version
 bin\vcl-fleet.cmd help
-bin\vcl-fleet.cmd init
+bin\vcl-fleet.cmd workspace init
 bin\vcl-fleet.cmd access bind admin --identity-file %USERPROFILE%\.ssh\id_ed25519
 bin\vcl-fleet.cmd node provision NAME --host HOST --host-key SHA256:… --identity-file "%USERPROFILE%\.ssh\id_ed25519" --server HOST
 bin\vcl-fleet.cmd sync --full
@@ -95,7 +104,7 @@ Cache `fleet.db` (schema 5 after verified migration) and UI runtime under
 
 ```bash
 python3 bin/vcl-fleet version
-python3 bin/vcl-fleet init
+python3 bin/vcl-fleet workspace init
 python3 bin/vcl-fleet access bind admin --identity-file ~/.ssh/id_ed25519
 python3 bin/vcl-fleet sync --full
 python3 bin/vcl-fleet status

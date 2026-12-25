@@ -109,11 +109,22 @@ PINNED_NODE_VER=$(grep -E '^NODE_PAYLOAD_VERSION[[:space:]]*=' "${ROOT}/lib/prov
   printf 'ERROR: Controller payload pin differs from Node version (%s != %s)\n' "$PINNED_NODE_VER" "$NODE_VER" >&2
   exit 1
 }
+BUILD_ID=$(sed -n 's/^VCL_FLEET_BUILD_ID = "\([^"]*\)".*/\1/p' lib/vincula-fleet.py)
+[[ -n "$BUILD_ID" && "$VERSION" == "$NODE_VER" &&
+   "$BUILD_ID" == "$(sed -n 's/^NODE_PAYLOAD_BUILD_ID = "\([^"]*\)".*/\1/p' lib/provision.py)" &&
+   "$BUILD_ID" == "$(sed -n 's/^BUILD_ID = "\([^"]*\)".*/\1/p' lib/config_transaction.py)" &&
+   "$BUILD_ID" == "$(sed -n 's/^SUPPORTED_BUILD_ID = "\([^"]*\)".*/\1/p' lib/declarative.py)" ]] || {
+  printf 'ERROR: incompatible Controller/Node build IDs\n' >&2
+  exit 1
+}
 NODE_TAR="${DIST_ROOT}/vincula-node-${NODE_VER}.tar.gz"
 [[ -f "$NODE_TAR" && -f "${NODE_TAR}.sha256" ]] || {
   printf 'ERROR: run build-release.sh first: missing %s\n' "$NODE_TAR" >&2
   exit 1
 }
+# Pin the actual Node archive, including same-version rebuilds.
+sha256sum -c --quiet release.lock
+tar -xOzf "$NODE_TAR" "vincula-node-$NODE_VER/release.lock" | cmp - release.lock
 mkdir -p "${OUT}/payload"
 install -m 0644 "$NODE_TAR" "${NODE_TAR}.sha256" "${OUT}/payload/"
 DIGEST=$(awk '{print $1}' "${NODE_TAR}.sha256")
@@ -125,6 +136,7 @@ p = pathlib.Path("${OUT}/payload/payload-manifest.json")
 p.write_text(
     json.dumps(
         {
+            "build_id": "$BUILD_ID",
             "controller_version": "${VERSION}",
             "node_payload_version": "${NODE_VER}",
             "sha256": "${DIGEST}",
