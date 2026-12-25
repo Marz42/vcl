@@ -24,7 +24,7 @@
 | 核对七台Fleet恢复及下一批0.5.x补修 | [`恢复记录`](operations/fleet-recovery-status.md) · [`可靠性待办`](plans/Fleet_Recovery_Reliability_Backlog.md) |
 | 查 2026-10-26 巡检/断连取证与独立代码审查 | [`巡检`](operations/2026-10-26-fleet-inspection.md) · [`断连`](operations/2026-10-26-urgentfury-disconnect.md) · [`代码审查`](plans/CODE_REVIEW_2026-10-26.md) |
 | 核对规格或验收 | [`specs/`](specs/README.md) · [`evidence/`](evidence/README.md) |
-| 测试 0.6.0-dev.1 | [开发版手册](operations/0.6.0-dev.md) · [F06-03 离线记录](evidence/0.6.0/F06-03_SECOND_GENERATION.md) |
+| 测试 0.6.0-dev.1 | [现场 Agent 双节点指南](operations/0.6.0-field/README.md) · [结果模板](operations/0.6.0-field/REPORT.md) · [开发版手册](operations/0.6.0-dev.md) · [F06-03 离线记录](evidence/0.6.0/F06-03_SECOND_GENERATION.md) |
 | 开始第二代实现或验收 | [阶段规格](specs/V0.6.x_SPEC.md) · [0.6.0 验收矩阵](specs/V0.6.0_Spec.md#ac-060) · [H06](plans/VCL_0.5-0.7_Human_Acceptance.md#h06-06x-declarative-controller) |
 | 推进 0.5.x～0.7.x 开发与阶段验收 | [`实施方案`](plans/VCL_0.5-0.7_Implementation_Plan.md) · [`人工验收清单`](plans/VCL_0.5-0.7_Human_Acceptance.md) |
 | 了解 0.7.x 之后长期架构（0.8～1.0+） | [`Post-0.7.x 演进白皮书`](specs/VCL_Post_0.7_Whitepaper.md) |
